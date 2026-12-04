@@ -4,11 +4,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Duration;
 
 /**
  * Keeps monthly match_results partitions ahead of time (current month + 3), on startup and daily, so new
@@ -34,6 +37,11 @@ public class PartitionMaintenance {
             Integer created = tx.execute(st -> {
                 // moving rows out of DEFAULT can take longer than the API statement timeout
                 jdbc.execute("SET LOCAL statement_timeout = '10min'");
+                // and past the client socket timeout (socketTimeout=30s); Hikari resets it when the connection is returned
+                jdbc.execute((ConnectionCallback<Void>) c -> {
+                    c.setNetworkTimeout(Runnable::run, (int) Duration.ofMinutes(11).toMillis());
+                    return null;
+                });
                 return jdbc.queryForObject("SELECT ensure_match_partitions((now() AT TIME ZONE 'UTC')::date, "
                         + "((now() AT TIME ZONE 'UTC') + interval '3 months')::date)", Integer.class);
             });

@@ -1,6 +1,8 @@
 package com.example.leaderboard.rest;
 
 import com.example.leaderboard.core.Models;
+import com.example.leaderboard.resilience.Resilience;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessException;
@@ -58,5 +60,19 @@ public class RestErrors {
     @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
     Err unavailable(Exception e) {
         return new Err("dependency unavailable");
+    }
+
+    // circuit breaker open, or the TimeLimiter gave up on the dependency
+    @ExceptionHandler({CallNotPermittedException.class, Resilience.DependencyTimeout.class,
+            java.util.concurrent.RejectedExecutionException.class})
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    Err circuit(Exception e) {
+        return new Err("dependency unavailable");
+    }
+
+    @ExceptionHandler(Models.QueueUnavailable.class)
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    Err queueUnavailable(Exception e) {
+        return new Err("queue unavailable, retry with the same matchId");
     }
 }

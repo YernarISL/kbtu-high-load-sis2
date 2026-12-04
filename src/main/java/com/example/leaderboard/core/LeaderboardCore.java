@@ -61,8 +61,7 @@ public class LeaderboardCore {
      * rejected. Concurrent attempts are serialized by an advisory lock on the match id.
      */
     public Models.SubmitResult submitMatch(Models.MatchSubmission m) {
-        validate(m);
-        catalog.requireOpen(m.leaderboardId());
+        checkAcceptable(m);
         // player_id order: matches that share players lock their entry rows in the same order
         var results = m.results().stream().sorted(Comparator.comparingLong(Models.PlayerResult::playerId)).toList();
 
@@ -98,6 +97,15 @@ public class LeaderboardCore {
             out.add(new Models.PlayerOutcome(a.playerId(), a.score(), rank));
         }
         return new Models.SubmitResult(out, t.replayed());
+    }
+
+    /**
+     * The checks that need no lock or write: payload rules and an open leaderboard. The async path runs them before
+     * publishing, so a request that can never be applied is rejected right away instead of in the consumer.
+     */
+    public void checkAcceptable(Models.MatchSubmission m) {
+        validate(m);
+        catalog.requireOpen(m.leaderboardId());
     }
 
     private static void validate(Models.MatchSubmission m) {
@@ -180,6 +188,19 @@ public class LeaderboardCore {
                 .map(m -> new Models.MatchRecord(m.getId().matchId(), m.getLeaderboardId(), m.getScoreDelta(),
                         m.isWin(), m.getPlacement(), m.getDurationMs(), m.getId().finishedAt()))
                 .toList();
+    }
+
+    /** The stored match, or empty when it has not been applied (yet). */
+    public Optional<Models.MatchSubmission> findMatch(UUID matchId) {
+        var rows = matches.findByIdMatchId(matchId);
+        if (rows.isEmpty()) return Optional.empty();
+        var first = rows.getFirst();
+        var results = rows.stream()
+                .sorted(Comparator.comparingInt(MatchResult::getPlacement).thenComparingLong(r -> r.getId().playerId()))
+                .map(r -> new Models.PlayerResult(r.getId().playerId(), r.getScoreDelta(), r.isWin(), r.getPlacement()))
+                .toList();
+        return Optional.of(new Models.MatchSubmission(first.getLeaderboardId(), matchId, first.getId().finishedAt(),
+                first.getDurationMs(), results));
     }
 
     private List<Models.Entry> hydrate(List<RankingCache.Row> rows, long firstRank0) {

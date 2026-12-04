@@ -1,0 +1,30 @@
+# CPU-based autoscaling: average CPU usage of the pods vs their request (250m), target 50%, 2..5 pods.
+# Needs metrics-server (minikube addons enable metrics-server).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: leaderboard
+  namespace: leaderboard
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: leaderboard
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - {type: Pods, value: 2, periodSeconds: 15}
+    scaleDown:
+      stabilizationWindowSeconds: 60   # demo: shrink 1 min after the load ends (default 5 min)
+      policies:
+        - {type: Pods, value: 1, periodSeconds: 30}

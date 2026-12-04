@@ -3,6 +3,10 @@ package com.example.leaderboard.core;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.example.leaderboard.resilience.ResilienceConfig;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -29,8 +33,9 @@ import java.util.function.Supplier;
  * lb:{id}:building rebuild lock (holds a token); while it exists, writes also go to the staging keys
  * lb:{id}:bz / bv  staging ZSET and HASH filled by the rebuild, renamed over z / v when it finishes.
  * </pre>
- * After a Redis failure the cache is skipped for one second (reads go straight to Postgres), so an outage
- * costs one command timeout, not one per request.
+ * Every command goes through the Resilience4j circuit breaker {@code redis}: the timeout is the Lettuce command
+ * timeout (200 ms), there is no retry (the fallback, Postgres, is cheaper than a second try), and once the breaker
+ * opens the cache is skipped without waiting for a timeout per request.
  */
 @Component
 public class RankingCache {
@@ -127,15 +132,16 @@ public class RankingCache {
             """, Long.class);
 
     private static final long LOCK_TTL_S = 120;
-    private static final long SKIP_AFTER_FAILURE_NS = Duration.ofSeconds(1).toNanos();
 
     private final StringRedisTemplate redis;
     private final long readyTtlSeconds;
-    private volatile long skipUntil = System.nanoTime();
+    private final CircuitBreaker breaker;
 
-    public RankingCache(StringRedisTemplate redis, @Value("${leaderboard.cache.ttl:6h}") Duration readyTtl) {
+    public RankingCache(StringRedisTemplate redis, @Value("${leaderboard.cache.ttl:6h}") Duration readyTtl,
+                        CircuitBreakerRegistry breakers) {
         this.redis = redis;
         this.readyTtlSeconds = Math.max(1, readyTtl.toSeconds());
+        this.breaker = breakers.circuitBreaker(ResilienceConfig.REDIS);
     }
 
     // ------------------------------------------------------------------ keys
@@ -247,15 +253,14 @@ public class RankingCache {
 
     // ------------------------------------------------------------------ failure handling
 
-    /** Runs a Redis call; null when Redis is skipped after a recent failure or fails now. */
+    /** Runs a Redis call through the circuit breaker; null (= ask Postgres) when it fails or the breaker is open. */
     private <T> T call(Supplier<T> op) {
-        if (System.nanoTime() - skipUntil < 0) return null;
         try {
-            return op.get();
+            return breaker.executeSupplier(op);
+        } catch (CallNotPermittedException e) {
+            return null;
         } catch (DataAccessException e) {
-            skipUntil = System.nanoTime() + SKIP_AFTER_FAILURE_NS;
-            log.warn("Redis unavailable, serving from Postgres for {} ms: {}",
-                    SKIP_AFTER_FAILURE_NS / 1_000_000, e.getMessage());
+            log.warn("Redis call failed, serving from Postgres: {}", e.getMessage());
             return null;
         }
     }

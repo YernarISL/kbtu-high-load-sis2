@@ -1,6 +1,9 @@
 package com.example.leaderboard.grpc;
 
 import com.example.leaderboard.core.Models;
+import com.example.leaderboard.resilience.Resilience;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.grpc.Status;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -8,6 +11,8 @@ import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.transaction.CannotCreateTransactionException;
+
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -25,6 +30,10 @@ class GrpcErrorsTest {
         assertEquals(Status.Code.UNAVAILABLE, code(new CannotGetJdbcConnectionException("pool")));
         // Hikari timeout while JpaTransactionManager opens the transaction
         assertEquals(Status.Code.UNAVAILABLE, code(new CannotCreateTransactionException("Could not open JPA EntityManager")));
+        // Resilience4j: open circuit breaker, TimeLimiter gave up
+        assertEquals(Status.Code.UNAVAILABLE, code(CallNotPermittedException.createCallNotPermittedException(
+                CircuitBreaker.ofDefaults("db-read"))));
+        assertEquals(Status.Code.UNAVAILABLE, code(new Resilience.DependencyTimeout("db-read", new TimeoutException())));
     }
 
     @Test

@@ -7,7 +7,12 @@ option java_package = "com.example.leaderboard.grpc.v2";
 // a single score; ids are numeric (players bigint, leaderboards int) instead of UUIDs.
 service LeaderboardService {
   // Idempotent by match_id: a retry with the same request is answered with replayed = true.
+  // Fallback: while Postgres is unavailable the match is queued in Kafka instead (queued = true, no scores).
   rpc SubmitMatch(SubmitMatchRequest) returns (SubmitMatchResponse);
+  // Async: the match is published to Kafka and applied by a consumer. OK = durable in Kafka, not applied yet.
+  // Same checks and idempotency key as SubmitMatch. Fallback: while Kafka is unavailable the match is written to
+  // Postgres directly (applied = true). UNAVAILABLE only when both are down (retry with the same match_id).
+  rpc SubmitMatchAsync(SubmitMatchRequest) returns (SubmitMatchAccepted);
   rpc GetTop(GetTopRequest) returns (GetTopResponse);
   rpc GetNeighbors(GetNeighborsRequest) returns (GetNeighborsResponse);
   rpc GetPlayerRank(GetPlayerRankRequest) returns (PlayerRank);
@@ -54,6 +59,12 @@ message PlayerOutcome {
 message SubmitMatchResponse {
   repeated PlayerOutcome players = 1;
   bool replayed = 2;            // true when the match was already applied (a retry)
+  bool queued = 3;              // fallback: Postgres was unavailable, the match is queued in Kafka; players is empty
+}
+
+message SubmitMatchAccepted {
+  string match_id = 1;
+  bool applied = 2;             // fallback: Kafka was unavailable, the match was written to Postgres directly
 }
 
 message GetTopRequest { int32 leaderboard_id = 1; int32 limit = 2; int32 offset = 3; }
