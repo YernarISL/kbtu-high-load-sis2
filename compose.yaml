@@ -1,7 +1,41 @@
-# Redis for the ranking cache. PostgreSQL comes from the DB tuning setup
+# Redis (ranking cache) and Kafka (async write path). PostgreSQL comes from the DB tuning setup
 # (sis3-leaderboard-db-tuning/docker-compose.yml: primary on 5432, database lb).
 services:
   redis:
     image: 'redis:7'
     ports:
       - '6379:6379'
+
+  # Single broker in KRaft mode (broker + controller in one process, no ZooKeeper).
+  # Sized for a small dev machine: 384 MB heap, topics capped by the app (24 h / 128 MB per partition).
+  kafka:
+    image: 'confluentinc/cp-kafka:7.5.0'
+    ports:
+      - '9092:9092'
+    environment:
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'   # any base64 16-byte id; fixed so the volume can be reused
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:29093'
+      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:29093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      # broker-wide caps (the app's topics set tighter ones)
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG_RETENTION_BYTES: 268435456
+      KAFKA_LOG_SEGMENT_BYTES: 67108864
+      KAFKA_HEAP_OPTS: '-Xms256m -Xmx384m'
+    mem_limit: 768m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+volumes:
+  kafka-data:

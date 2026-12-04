@@ -59,4 +59,10 @@ public class RestErrors {
     Err unavailable(Exception e) {
         return new Err("dependency unavailable");
     }
+
+    @ExceptionHandler(Models.QueueUnavailable.class)
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    Err queueUnavailable(Exception e) {
+        return new Err("queue unavailable, retry with the same matchId");
+    }
 }

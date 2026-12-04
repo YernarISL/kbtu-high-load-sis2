@@ -33,6 +33,8 @@ public class GrpcErrors implements GrpcExceptionHandler {
         if (e instanceof Models.NotFound) return Status.NOT_FOUND.withDescription(e.getMessage());
         if (e instanceof Models.IdempotencyConflict) return Status.ALREADY_EXISTS.withDescription(e.getMessage());
         if (e instanceof Models.LeaderboardClosed) return Status.FAILED_PRECONDITION.withDescription(e.getMessage());
+        if (e instanceof Models.QueueUnavailable)
+            return Status.UNAVAILABLE.withDescription("queue unavailable, retry with the same match_id");
         if (isTransient(e)) return Status.UNAVAILABLE.withDescription("dependency unavailable");
         return Status.INTERNAL.withDescription("internal error");
     }

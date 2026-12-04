@@ -48,6 +48,13 @@ public final class Models {
         }
     }
 
+    /** The async write path could not hand the match to Kafka; safe to retry with the same match id. */
+    public static class QueueUnavailable extends RuntimeException {
+        public QueueUnavailable(String m, Throwable cause) {
+            super(m, cause);
+        }
+    }
+
     /** The leaderboard's season is not active, so it no longer accepts matches. */
     public static class LeaderboardClosed extends RuntimeException {
         public LeaderboardClosed(String m) {

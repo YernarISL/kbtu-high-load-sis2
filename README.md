@@ -1,6 +1,6 @@
 # Game Leaderboard: gRPC service with a REST/JSON baseline
 
-A leaderboard service in Java 21 / Spring Boot 4 that exposes the same business logic twice: as a **gRPC service over HTTP/2 with Protobuf** and as a **REST/JSON API over HTTP/1.1** used as the measurement baseline. PostgreSQL is the source of truth and runs the **tuned schema** from the DB tuning work (secondary indexes for every API query, monthly partitions of the match log, one active season enforced by the database). Redis is **only a cache**: a ZSET per leaderboard for rank / top-N / neighbours, and a Spring Cache (`@Cacheable` + TTL) for `GET top` pages. When Redis is cold or down, every read is answered by the indexed Postgres queries. Writes are **idempotent** by match id, every hop has a **timeout**, and the client **retries** only transient failures.
+A leaderboard service in Java 21 / Spring Boot 4 that exposes the same business logic twice: as a **gRPC service over HTTP/2 with Protobuf** and as a **REST/JSON API over HTTP/1.1** used as the measurement baseline. PostgreSQL is the source of truth and runs the **tuned schema** from the DB tuning work (secondary indexes for every API query, monthly partitions of the match log, one active season enforced by the database). Redis is **only a cache**: a ZSET per leaderboard for rank / top-N / neighbours, and a Spring Cache (`@Cacheable` + TTL) for `GET top` pages. When Redis is cold or down, every read is answered by the indexed Postgres queries. Matches can also be submitted **asynchronously through Kafka**: the API publishes the match and returns `202`, and a consumer writes it to Postgres and Redis. Writes are **idempotent** by match id, every hop has a **timeout**, and the client **retries** only transient failures.
 
 ## 1. Architecture
 
@@ -12,6 +12,11 @@ flowchart LR
   SVC -->|source of truth| PG[(PostgreSQL 16<br/>players, seasons, leaderboards,<br/>leaderboard_entries,<br/>match_results partitioned by month)]
   SVC -->|cache| RD[(Redis<br/>ZSET per board,<br/>top pages with TTL)]
   RD -. cold / down: fall back .-> PG
+  SVC -->|async submit: publish, 202| K[[Kafka<br/>match-results]]
+  K -->|consumer group| W[MatchConsumer<br/>same SubmitMatch logic]
+  W --> PG
+  W --> RD
+  W -. cannot be applied .-> DLT[[match-results-dlt]]
 ```
 
 Both the gRPC service and the REST controller are thin adapters over one `LeaderboardCore`, so any measured difference comes from the protocol and serialization, not from business logic.
@@ -58,6 +63,8 @@ The contract is [`src/main/proto/leaderboard/v2/leaderboard.proto`](src/main/pro
 | gRPC (`leaderboard.v2.LeaderboardService`) | REST baseline |
 | --- | --- |
 | `SubmitMatch` | `POST /v2/leaderboards/{id}/matches` |
+| `SubmitMatchAsync` (via Kafka) | `POST /v2/leaderboards/{id}/matches/async` → `202` |
+| none (poll for an async match) | `GET /v2/matches/{matchId}` → `200` applied / `404` not (yet) |
 | `GetTop` | `GET /v2/leaderboards/{id}/top?limit&offset` |
 | `GetNeighbors` | `GET /v2/leaderboards/{id}/players/{pid}/neighbors?radius` |
 | `GetPlayerRank` | `GET /v2/leaderboards/{id}/players/{pid}` |
@@ -73,6 +80,7 @@ Scoring: a player's first match on a board starts from 1000; each result adds `s
 | Match id reused with a different payload | `ALREADY_EXISTS` | 409 | no |
 | Leaderboard of an inactive season | `FAILED_PRECONDITION` | 422 | no |
 | Pool exhausted, statement timeout, Postgres down | `UNAVAILABLE` | 503 | **yes** |
+| Async submit: Kafka did not acknowledge the record | `UNAVAILABLE` | 503 | **yes** |
 
 Redis failures never reach the caller.
 
@@ -92,6 +100,15 @@ Redis failures never reach the caller.
 
 **Top pages (`@Cacheable` + TTL).** `TopCache.top` is cache-aside through Spring Cache on Redis (`config/CacheConfig`). The key is `top::<lb>:<limit>:<offset>`, the value is the page as JSON, and the TTL is `leaderboard.cache.top-ttl` (5 s). A miss computes the page (ZSET or Postgres) and stores it; concurrent misses on one instance compute it once (`sync = true`). Pages are not evicted on writes, so a page is at most one TTL old. `WatchTop` bypasses this cache and pushes fresh snapshots. Cache errors are logged and the page is computed uncached.
 
+**Async write path (Kafka).** `POST .../matches/async` and `SubmitMatchAsync` take the same body and run the same checks that need no write (payload rules, the leaderboard exists and is open). A request that fails them gets its 4xx at once and is not published. Otherwise the match is published to the topic `match-results` (3 partitions, key = match id, JSON `kafka/MatchEvent`), and the API answers `202` only after the broker acknowledges it (`acks=all`, idempotent producer), so an accepted match is durable. `MatchConsumer` (group `leaderboard-score-writer`, one thread per partition) calls the same `LeaderboardCore.submitMatch` as the sync API: one Postgres transaction, then the Redis ZSET.
+- **At-least-once delivery, exactly-once effect.** A redelivered record or a client retry is a replay of the match id, so it does not change the score again. Offsets are committed after the record is applied.
+- **Errors** (`kafka/KafkaConfig`):
+  - Postgres unavailable: retried with backoff (0.5 s, doubling to 10 s) without limit. The partition waits, nothing is skipped, and the consumer catches up when the database is back.
+  - A record that can never be applied (unreadable JSON, unknown player, a payload conflict, a season closed after it was accepted): moved to `match-results-dlt` at once, so it does not block the records behind it.
+  - Anything else: 3 retries, then the dead-letter topic.
+- **Kafka down:** the producer fails within about 3 s (`max.block.ms`, `delivery.timeout.ms`) and the API answers `503`; the client retries with the same match id. Sync endpoints and reads do not depend on Kafka.
+- **Retention:** 24 h and 128 MB per partition (dead letters: 7 days, 64 MB). The topic is a hand-off queue; Postgres keeps the history.
+
 **Timeouts.** Each inner timeout is smaller than the deadline of the caller above it. gRPC propagates the client's deadline, and the service checks it (`grpc/Deadlines`) before doing work for a caller that has already given up.
 
 | Hop | Timeout |
@@ -100,6 +117,8 @@ Redis failures never reach the caller.
 | Client read deadline (all attempts) | 1000 ms |
 | Hikari connection wait | 500 ms |
 | Postgres statement (`statement_timeout`; parallel query off for API connections) | 800 ms |
+| JDBC socket read (server frozen or unreachable, where `statement_timeout` cannot fire) | 30 s |
+| Kafka publish (broker ack) | ~3 s, then 503 |
 | Redis command | 200 ms |
 | Retry backoff | exponential from 100 ms, x2, max 1 s, full jitter, max 4 attempts |
 
@@ -112,14 +131,14 @@ Requirements: JDK 21, Maven 3.9+, Docker.
 ```bash
 # PostgreSQL 16: the primary of the DB tuning setup (../sis3-leaderboard-db-tuning, port 5432, database lb, user postgres)
 (cd ../sis3-leaderboard-db-tuning && docker compose up -d primary replica)
-docker compose up -d redis                       # Redis (compose.yaml)
+docker compose up -d redis kafka                 # Redis + Kafka (compose.yaml; Kafka: KRaft, 384 MB heap)
 mvn -DskipTests package
 java -jar target/leaderboard-0.0.1-SNAPSHOT.jar  # Flyway creates the schema on first start
 # test data, once (100k players, 500k matches = 1M match rows, ~40 s, ~0.3 GB + WAL on each node):
 docker exec -i sis3-leaderboard-db-tuning-primary-1 psql -U postgres -d lb -v ON_ERROR_STOP=1 < db/seed/seed.sql
 ```
 
-Connection settings can be overridden with `DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`. The seed refuses to run on a database that already has players. The tuning size (`-v players=1000000 -v matches=10000000`) needs about 5 GB on the primary, plus WAL and the same again on the replica.
+Connection settings can be overridden with `DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `KAFKA_BOOTSTRAP` (default `localhost:9092`). The app starts without Kafka; only the async endpoints need it. The seed refuses to run on a database that already has players. The tuning size (`-v players=1000000 -v matches=10000000`) needs about 5 GB on the primary, plus WAL and the same again on the replica.
 
 ```bash
 curl "localhost:8080/v2/leaderboards/5/top?limit=3"               # 1st call: miss; repeats within 5 s: hit
@@ -131,6 +150,17 @@ curl -X POST localhost:8080/v2/leaderboards/5/matches -H 'Content-Type: applicat
              {"playerId":40001,"scoreDelta":-25,"isWin":false,"placement":2}]}'
 # repeat the same POST: same scores with "replayed": true; change a delta with the same matchId: 409
 curl "localhost:8080/v2/players/40000/matches?limit=5"
+
+# async: 202 at once, applied by the Kafka consumer a moment later
+curl -i -X POST localhost:8080/v2/leaderboards/5/matches/async -H 'Content-Type: application/json' -d '{
+  "matchId":"6f1c7a52-6a43-4d0e-9a51-2b1f0f2d1a02","finishedAtMs":'$(date +%s000)',"durationMs":600000,
+  "results":[{"playerId":40000,"scoreDelta":25,"isWin":true,"placement":1},
+             {"playerId":40001,"scoreDelta":-25,"isWin":false,"placement":2}]}'
+curl -i localhost:8080/v2/matches/6f1c7a52-6a43-4d0e-9a51-2b1f0f2d1a02    # 200 once applied
+docker exec leaderboard-kafka-1 kafka-consumer-groups --bootstrap-server localhost:9092 \
+  --describe --group leaderboard-score-writer                             # LAG 0 = all applied
+docker exec leaderboard-kafka-1 kafka-console-consumer --bootstrap-server localhost:9092 \
+  --topic match-results-dlt --from-beginning --property print.key=true --timeout-ms 5000   # dead letters
 ```
 
 gRPC listens on `:9090` (server reflection is on: `grpcurl -plaintext localhost:9090 list`), REST on `:8080`.
@@ -145,6 +175,7 @@ mvn test
 | --- | --- |
 | `RetryAndDeadlineTest` (in-process gRPC) | `UNAVAILABLE` is retried with the same match id and succeeds; retries stop at 4 attempts; client errors are never retried; a slow server fails with `DEADLINE_EXCEEDED` at the deadline, and the server sees the client's deadline |
 | `GrpcErrorsTest` | transient failures map to `UNAVAILABLE`; client mistakes, unknown ids, conflicts and closed boards never do |
+| `KafkaAsyncIntegrationTest` (PostgreSQL 16 + Redis 7 + Kafka 7.5 in Testcontainers) | `202` and the consumer applies the match to Postgres **and** the Redis ZSET; requests that can never be applied get 4xx and are not published; the same match published 3 times changes the score once; unreadable and unknown-player records go to the dead-letter topic and the record behind them is still applied; **Postgres paused: the consumer retries and catches up**; **Kafka paused: 503 within seconds**, the retry with the same match id is accepted and applied |
 | `LeaderboardServiceIntegrationTest` (PostgreSQL 16 + Redis 7 in Testcontainers, the real Flyway schema) | 16 concurrent attempts of one match apply once; a reused match id with another payload or another `finished_at` is rejected; score floor at 0 and `best_score`; closed / unknown boards and unknown players are rejected with nothing written; history paging; **Postgres and the Redis ZSET return the same order, ties and ranks** for top, pages, neighbours and rank; a loaded cache is updated by writes; **Redis paused: writes succeed, reads come from Postgres, the board is invalidated and rebuilt**; **`GET top` is cache-aside: a miss stores the page with the TTL, hits serve it (gRPC and REST), it expires and is recomputed**; errors are not cached; partition maintenance moves rows out of DEFAULT; gRPC and REST end to end |
 
 **Benchmark** (against the running service with the default seed):
@@ -261,14 +292,15 @@ The server maps the Redis timeout to `UNAVAILABLE` / `503`; the client retries o
 ## 8. Limitations and next steps
 
 - **No TLS or authentication yet.** Both would be added at the gateway (mTLS between gateway and service) and apply equally to both protocols.
-- **Kafka and workers from the HLD are omitted.** `SubmitMatch` is already idempotent by match id, so an at-least-once consumer can call the same code.
+- **Async rejections are not reported to the client.** A match moved to the dead-letter topic stays `404` on `GET /v2/matches/{id}`; a status table (or a reply topic) would let the client see why. Dead letters are replayed by hand after the cause is fixed.
+- **One Kafka broker** in dev (replication factor 1). Production needs 3 brokers, `replication.factor=3`, `min.insync.replicas=2`.
 - **Top pages can be up to one TTL (5 s) old**; `WatchTop` is the live view. Evicting pages on every write would need a key scan per write.
 - **Rank on the write path** is returned only when the ZSET is loaded (0 otherwise), because the Postgres rank query is O(rank).
 - **Season end**: a job should mark the season inactive, compute final ranks (`rank() OVER (ORDER BY score DESC, player_id DESC)` over the same index) and store rewards.
 - **Old partitions** are never dropped; a retention job can `DETACH` + `DROP` a month in milliseconds.
 - **WatchTop is per instance.** With several replicas, `ScoreChanged` should be fanned out through Redis Pub/Sub or Kafka.
 - **Hot-board sharding.** One ZSET per board; keys already use a Redis Cluster hash tag (`lb:{id}`).
-- **Kubernetes** (next step): run Flyway as a Job or init container rather than on every pod start, the seed as a one-off Job, and the settings from a ConfigMap / Secret (`DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`).
+- **Kubernetes** (next step): run Flyway as a Job or init container rather than on every pod start, the seed as a one-off Job, and the settings from a ConfigMap / Secret (`DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `KAFKA_BOOTSTRAP`). Consumers scale with replicas up to the partition count (3).
 
 ## 9. Repository layout
 
@@ -281,6 +313,7 @@ src/main/java/com/example/leaderboard/
   entity/      JPA entities of the tuned schema (Player, Season, Leaderboard, LeaderboardEntry, MatchResult)
   repository/  Spring Data repositories with the tuned queries; MatchWriter (write path in SQL)
   config/      CacheConfig (Spring Cache on Redis, TTL, error handler)
+  kafka/       MatchPublisher (async submit), MatchConsumer (applies matches), MatchEvent, KafkaConfig (topics, DLT, retries)
   grpc/        LeaderboardGrpcService, GrpcErrors, Deadlines, TopBroadcaster (WatchTop), Pb
   rest/        LeaderboardRestController, RestErrors
   client/      LeaderboardClient (gRPC), RestLeaderboardClient, RetryConfig
@@ -288,5 +321,5 @@ src/main/resources/db/migration/V1__schema.sql   Flyway: tuned schema + partitio
 db/seed/seed.sql                                 test data (psql, not a migration)
 db/tuning/                                       original before/after tuning scripts (reference)
 src/test/java/com/example/leaderboard/           tests; bench/Bench.java benchmark harness
-compose.yaml                                     Redis (Postgres comes from the DB tuning setup)
+compose.yaml                                     Redis and Kafka (Postgres comes from the DB tuning setup)
 ```

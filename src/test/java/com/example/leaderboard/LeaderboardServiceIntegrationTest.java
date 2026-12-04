@@ -45,7 +45,10 @@ import static org.mockito.Mockito.doNothing;
 
 /** Match writes, idempotency, cache/Postgres consistency and error mapping against real PostgreSQL and Redis. */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"leaderboard.cache.warmup-interval=1h", "leaderboard.cache.top-ttl=2s"})
+        properties = {"leaderboard.cache.warmup-interval=1h", "leaderboard.cache.top-ttl=2s",
+                // the async path has its own test (KafkaAsyncIntegrationTest); never touch a local broker from here
+                "spring.kafka.bootstrap-servers=localhost:1", "spring.kafka.listener.auto-startup=false",
+                "spring.kafka.admin.auto-create=false"})
 @Testcontainers
 class LeaderboardServiceIntegrationTest {
     @Container

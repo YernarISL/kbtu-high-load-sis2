@@ -3,6 +3,8 @@ package com.example.leaderboard.rest;
 import com.example.leaderboard.core.LeaderboardCore;
 import com.example.leaderboard.core.Models;
 import com.example.leaderboard.core.TopCache;
+import com.example.leaderboard.kafka.MatchPublisher;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
@@ -35,16 +37,26 @@ public class LeaderboardRestController {
     public record SubmitMatchResp(List<PlayerOutcomeDto> players, boolean replayed) {
     }
 
+    /** Async submit: the match is queued in Kafka; poll {@code statusUrl} until it is applied. */
+    public record AcceptedResp(String matchId, String status, String statusUrl) {
+    }
+
+    public record MatchDto(String matchId, int leaderboardId, long finishedAtMs, int durationMs,
+                           List<PlayerResultDto> results) {
+    }
+
     public record MatchRecordDto(String matchId, int leaderboardId, int scoreDelta, boolean isWin, int placement,
                                  int durationMs, long finishedAtMs) {
     }
 
     private final LeaderboardCore core;
     private final TopCache topCache;
+    private final MatchPublisher publisher;
 
-    public LeaderboardRestController(LeaderboardCore core, TopCache topCache) {
+    public LeaderboardRestController(LeaderboardCore core, TopCache topCache, MatchPublisher publisher) {
         this.core = core;
         this.topCache = topCache;
+        this.publisher = publisher;
     }
 
     static EntryDto dto(Models.Entry e) {
@@ -53,19 +65,47 @@ public class LeaderboardRestController {
 
     @PostMapping("/leaderboards/{lb}/matches")
     public SubmitMatchResp submit(@PathVariable int lb, @RequestBody SubmitMatchBody b) {
-        if (b.matchId() == null) throw new IllegalArgumentException("matchId is required");
-        UUID matchId;
-        try {
-            matchId = UUID.fromString(b.matchId());
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("not a valid UUID: '" + b.matchId() + "'");
-        }
-        var results = b.results() == null ? List.<Models.PlayerResult>of() : b.results().stream()
-                .map(r -> new Models.PlayerResult(r.playerId(), r.scoreDelta(), r.isWin(), r.placement())).toList();
-        var res = core.submitMatch(new Models.MatchSubmission(lb, matchId,
-                b.finishedAtMs() == 0 ? null : Instant.ofEpochMilli(b.finishedAtMs()), b.durationMs(), results));
+        var res = core.submitMatch(submission(lb, b));
         return new SubmitMatchResp(res.players().stream()
                 .map(p -> new PlayerOutcomeDto(p.playerId(), p.score(), p.rank())).toList(), res.replayed());
+    }
+
+    /**
+     * Same body and checks as {@link #submit}, but the match is only published to Kafka; a consumer writes it to
+     * Postgres and Redis. 202 = durable in Kafka, not applied yet. Retrying with the same matchId is safe.
+     */
+    @PostMapping("/leaderboards/{lb}/matches/async")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public AcceptedResp submitAsync(@PathVariable int lb, @RequestBody SubmitMatchBody b) {
+        var m = submission(lb, b);
+        publisher.publish(m);
+        return new AcceptedResp(m.matchId().toString(), "accepted", "/v2/matches/" + m.matchId());
+    }
+
+    /** 200 once the match is applied; 404 while it is still queued (or was never submitted, or was rejected). */
+    @GetMapping("/matches/{matchId}")
+    public MatchDto match(@PathVariable String matchId) {
+        var m = core.findMatch(uuid(matchId))
+                .orElseThrow(() -> new Models.NotFound("match " + matchId + " is not applied"));
+        return new MatchDto(m.matchId().toString(), m.leaderboardId(), m.finishedAt().toEpochMilli(), m.durationMs(),
+                m.results().stream().map(r -> new PlayerResultDto(r.playerId(), r.scoreDelta(), r.win(), r.placement()))
+                        .toList());
+    }
+
+    private static Models.MatchSubmission submission(int lb, SubmitMatchBody b) {
+        if (b.matchId() == null) throw new IllegalArgumentException("matchId is required");
+        var results = b.results() == null ? List.<Models.PlayerResult>of() : b.results().stream()
+                .map(r -> new Models.PlayerResult(r.playerId(), r.scoreDelta(), r.isWin(), r.placement())).toList();
+        return new Models.MatchSubmission(lb, uuid(b.matchId()),
+                b.finishedAtMs() == 0 ? null : Instant.ofEpochMilli(b.finishedAtMs()), b.durationMs(), results);
+    }
+
+    private static UUID uuid(String s) {
+        try {
+            return UUID.fromString(s);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("not a valid UUID: '" + s + "'");
+        }
     }
 
     @GetMapping("/leaderboards/{lb}/top")

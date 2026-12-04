@@ -8,6 +8,9 @@ option java_package = "com.example.leaderboard.grpc.v2";
 service LeaderboardService {
   // Idempotent by match_id: a retry with the same request is answered with replayed = true.
   rpc SubmitMatch(SubmitMatchRequest) returns (SubmitMatchResponse);
+  // Async: the match is published to Kafka and applied by a consumer. OK = durable in Kafka, not applied yet.
+  // Same checks and idempotency key as SubmitMatch; UNAVAILABLE when Kafka is down (retry with the same match_id).
+  rpc SubmitMatchAsync(SubmitMatchRequest) returns (SubmitMatchAccepted);
   rpc GetTop(GetTopRequest) returns (GetTopResponse);
   rpc GetNeighbors(GetNeighborsRequest) returns (GetNeighborsResponse);
   rpc GetPlayerRank(GetPlayerRankRequest) returns (PlayerRank);
@@ -55,6 +58,8 @@ message SubmitMatchResponse {
   repeated PlayerOutcome players = 1;
   bool replayed = 2;            // true when the match was already applied (a retry)
 }
+
+message SubmitMatchAccepted { string match_id = 1; }
 
 message GetTopRequest { int32 leaderboard_id = 1; int32 limit = 2; int32 offset = 3; }
 message GetTopResponse { repeated Entry entries = 1; }
