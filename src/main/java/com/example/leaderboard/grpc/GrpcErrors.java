@@ -1,6 +1,8 @@
 package com.example.leaderboard.grpc;
 
 import com.example.leaderboard.core.Models;
+import com.example.leaderboard.resilience.Resilience;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.grpc.Status;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
@@ -35,7 +37,9 @@ public class GrpcErrors implements GrpcExceptionHandler {
         if (e instanceof Models.LeaderboardClosed) return Status.FAILED_PRECONDITION.withDescription(e.getMessage());
         if (e instanceof Models.QueueUnavailable)
             return Status.UNAVAILABLE.withDescription("queue unavailable, retry with the same match_id");
-        if (isTransient(e)) return Status.UNAVAILABLE.withDescription("dependency unavailable");
+        if (isTransient(e) || e instanceof CallNotPermittedException || e instanceof Resilience.DependencyTimeout
+                || e instanceof java.util.concurrent.RejectedExecutionException)
+            return Status.UNAVAILABLE.withDescription("dependency unavailable");
         return Status.INTERNAL.withDescription("internal error");
     }
 

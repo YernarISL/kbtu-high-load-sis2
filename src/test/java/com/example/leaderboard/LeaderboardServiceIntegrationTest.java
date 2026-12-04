@@ -7,6 +7,8 @@ import com.example.leaderboard.core.Models;
 import com.example.leaderboard.core.RankingCache;
 import com.example.leaderboard.core.RankingCacheLoader;
 import com.example.leaderboard.core.TopCache;
+import com.example.leaderboard.resilience.ResilienceConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import com.example.leaderboard.rest.LeaderboardRestController.PlayerResultDto;
 import com.example.leaderboard.rest.LeaderboardRestController.SubmitMatchBody;
 import io.grpc.Status;
@@ -90,6 +92,8 @@ class LeaderboardServiceIntegrationTest {
     JdbcTemplate jdbc;
     @Autowired
     TopCache topCache;
+    @Autowired
+    CircuitBreakerRegistry breakers;
     @Autowired
     StringRedisTemplate redisTemplate;
     @LocalServerPort
@@ -300,7 +304,14 @@ class LeaderboardServiceIntegrationTest {
         assertEquals(Boolean.FALSE, redisTemplate.hasKey(key));
 
         assertEquals(2, topCache.top(lb, 10, 0).entries().size());          // miss: computed and stored
-        assertEquals(Boolean.TRUE, redisTemplate.hasKey(key));
+        // Spring Data Redis 4 writes cache entries asynchronously: the SET follows the response by a moment
+        long stored = System.nanoTime() + 2_000_000_000L;
+        while (!Boolean.TRUE.equals(redisTemplate.hasKey(key)) && System.nanoTime() < stored) Thread.sleep(10);
+        assertEquals(Boolean.TRUE, redisTemplate.hasKey(key), () -> {
+            var cb = breakers.circuitBreaker(ResilienceConfig.REDIS);
+            return "page not stored: redis breaker " + cb.getState() + ", not permitted "
+                    + cb.getMetrics().getNumberOfNotPermittedCalls() + ", keys " + redisTemplate.keys("top::*");
+        });
         long ttlMs = redisTemplate.getExpire(key, java.util.concurrent.TimeUnit.MILLISECONDS);
         assertTrue(ttlMs > 0 && ttlMs <= 2000, "TTL " + ttlMs);
 

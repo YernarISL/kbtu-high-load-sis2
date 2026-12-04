@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Async write path: REST -> Kafka -> consumer -> Postgres + Redis, at-least-once delivery, dead letters, outages. */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"leaderboard.cache.warmup-interval=1h", "leaderboard.kafka.send-timeout=4s"})
+        properties = {"leaderboard.cache.warmup-interval=1h"})
 @Testcontainers
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class KafkaAsyncIntegrationTest {
@@ -249,25 +249,31 @@ class KafkaAsyncIntegrationTest {
         assertEquals(Map.of("score", 1040, "wins", 1, "losses", 0), entry(winner));
     }
 
-    /** Kafka down: the client gets 503 quickly and can retry the same matchId; nothing is half-written. */
+    /** Kafka down: the async submit falls back to a direct Postgres write (200 "applied"), within seconds. */
     @Test
     @Order(6)
-    void kafkaOutage_isReportedAs503() throws Exception {
+    void kafkaOutage_asyncSubmitFallsBackToADirectWrite() throws Exception {
         var docker = kafka.getDockerClient();
         String id = UUID.randomUUID().toString();
+        String req = body(id, winner, loser, 5);              // the same body on every attempt
         docker.pauseContainerCmd(kafka.getContainerId()).exec();
         try {
             long t0 = System.nanoTime();
-            var r = post("/v2/leaderboards/" + lb + "/matches/async", body(id, winner, loser, 5));
-            assertEquals(503, r.statusCode(), r.body());
-            assertTrue(System.nanoTime() - t0 < 6_000_000_000L, "fails fast");
+            var r = post("/v2/leaderboards/" + lb + "/matches/async", req);
+            assertEquals(200, r.statusCode(), r.body());
+            assertTrue(r.body().contains("\"status\":\"applied\""), r.body());
+            assertTrue(System.nanoTime() - t0 < 6_000_000_000L, "falls back quickly");
+            assertEquals(1005, entry(winner).get("score"));   // applied before the response
         } finally {
             docker.unpauseContainerCmd(kafka.getContainerId()).exec();
         }
-        // the retry after the outage is accepted and applied
+        // a retry after the outage goes through Kafka and is a replay: applied once, nothing in the dead-letter topic
         await().atMost(APPLIED_WITHIN).ignoreExceptions().until(() ->
-                post("/v2/leaderboards/" + lb + "/matches/async", body(id, winner, loser, 5)).statusCode() == 202);
-        await().atMost(APPLIED_WITHIN).until(() -> core.findMatch(UUID.fromString(id)).isPresent());
+                post("/v2/leaderboards/" + lb + "/matches/async", req).statusCode() == 202);
+        var marker = match(lb, player(), player(), 1);
+        kafkaTemplate.send(topic, id, json(marker));          // same key = same partition, behind the retry
+        await().atMost(APPLIED_WITHIN).until(() -> core.findMatch(marker.matchId()).isPresent());
+        assertEquals(1005, entry(winner).get("score"));
     }
 
     static String json(Models.MatchSubmission m) {
