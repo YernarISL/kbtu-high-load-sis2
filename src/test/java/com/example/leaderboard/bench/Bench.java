@@ -2,8 +2,9 @@ package com.example.leaderboard.bench;
 
 import com.example.leaderboard.client.LeaderboardClient;
 import com.example.leaderboard.client.RestLeaderboardClient;
-import com.example.leaderboard.grpc.v1.*;
+import com.example.leaderboard.grpc.v2.*;
 import com.example.leaderboard.rest.LeaderboardRestController.EntryDto;
+import com.example.leaderboard.rest.LeaderboardRestController.PlayerRankDto;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -27,7 +28,7 @@ import java.util.function.Function;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Benchmark harness: gRPC vs REST/JSON against a running, seeded service.
+ * Benchmark harness: gRPC vs REST/JSON against a running service seeded with db/seed/seed.sql.
  * <pre>
  * modes (first arg): smoke | payload | wire | latency | chaos | all
  * -Dbench.duration=20 -Dbench.warmup=10 -Dbench.runs=3 -Dbench.concurrency=50 -Dbench.channels=10
@@ -35,8 +36,9 @@ import java.util.zip.GZIPOutputStream;
  * Both protocols use the production clients (deadlines, retries) and fully deserialize responses.
  */
 public class Bench {
-    static final String LB = new UUID(0, 1).toString();
-    static final String READ_USER = new UUID(0, 40_000).toString();   // never written by the benchmark
+    static final int LB = 5;                                           // season 3 (active), ranked, from db/seed/seed.sql
+    static final long READ_PLAYER = 40_000;                            // never written by the benchmark
+    static final int PLAYERS = 100_000;                          // default size of db/seed/seed.sql
     static final String GRPC = "localhost:9090", REST = "http://localhost:8080";
     static final String[] SCENARIOS = {"top100", "neighbors", "rank", "submit"};
 
@@ -70,9 +72,12 @@ public class Bench {
             var c = clients.get(worker % clients.size());
             switch (s) {
                 case "top100" -> check(c.top(LB, 100).getEntriesCount() == 100);
-                case "neighbors" -> check(c.neighbors(LB, READ_USER, 5).getEntriesCount() == 11);
-                case "rank" -> check(c.userRank(LB, READ_USER).getRank() > 0);
-                case "submit" -> c.submitScore(LB, randomUser(), randomScore(), UUID.randomUUID().toString());
+                case "neighbors" -> check(c.neighbors(LB, READ_PLAYER, 5).getEntriesCount() == 11);
+                case "rank" -> check(c.playerRank(LB, READ_PLAYER).getEntry().getRank() > 0);
+                case "submit" -> {
+                    long[] p = randomPair();
+                    c.submitMatch(LeaderboardClient.oneVsOne(LB, p[0], p[1], randomDelta()));
+                }
                 default -> throw new IllegalArgumentException(s);
             }
         }
@@ -96,22 +101,28 @@ public class Bench {
         public void call(String s, int worker) {
             switch (s) {
                 case "top100" -> check(c.top(LB, 100).size() == 100);
-                case "neighbors" -> check(c.neighbors(LB, READ_USER, 5).size() == 11);
-                case "rank" -> check(c.userRank(LB, READ_USER).rank() > 0);
-                case "submit" -> c.submitScore(LB, randomUser(), randomScore(), UUID.randomUUID().toString());
+                case "neighbors" -> check(c.neighbors(LB, READ_PLAYER, 5).size() == 11);
+                case "rank" -> check(c.playerRank(LB, READ_PLAYER).entry().rank() > 0);
+                case "submit" -> {
+                    long[] p = randomPair();
+                    c.submitMatch(LB, RestLeaderboardClient.oneVsOne(p[0], p[1], randomDelta()));
+                }
                 default -> throw new IllegalArgumentException(s);
             }
         }
     }
 
-    static String randomUser() {
-        int i;
-        do i = ThreadLocalRandom.current().nextInt(1, 100_001); while (i == 40_000);   // keep READ_USER fixed
-        return new UUID(0, i).toString();
+    /** Two different random players, never READ_PLAYER (its rank and neighbours stay stable). */
+    static long[] randomPair() {
+        var rnd = ThreadLocalRandom.current();
+        long a, b;
+        do a = rnd.nextLong(1, PLAYERS + 1); while (a == READ_PLAYER);
+        do b = rnd.nextLong(1, PLAYERS + 1); while (b == READ_PLAYER || b == a);
+        return new long[]{a, b};
     }
 
-    static long randomScore() {
-        return ThreadLocalRandom.current().nextInt(6000);
+    static int randomDelta() {
+        return ThreadLocalRandom.current().nextInt(10, 31);
     }
 
     static void check(boolean ok) {
@@ -294,20 +305,21 @@ public class Bench {
             var rTop = r.top(LB, 10);
             System.out.println("GetTop(10)     gRPC == REST: " + gTop.equals(rTop) + "  first=" + rTop.get(0));
             check(gTop.equals(rTop));
-            var gN = g.neighbors(LB, READ_USER, 5).getEntriesList().stream().map(Bench::dto).toList();
-            System.out.println("GetNeighbors   gRPC == REST: " + gN.equals(r.neighbors(LB, READ_USER, 5)) + "  size=" + gN.size());
-            check(gN.equals(r.neighbors(LB, READ_USER, 5)));
-            var gR = dto(g.userRank(LB, READ_USER));
-            System.out.println("GetUserRank    gRPC == REST: " + gR.equals(r.userRank(LB, READ_USER)) + "  " + gR);
-            check(gR.equals(r.userRank(LB, READ_USER)));
+            var gN = g.neighbors(LB, READ_PLAYER, 5).getEntriesList().stream().map(Bench::dto).toList();
+            System.out.println("GetNeighbors   gRPC == REST: " + gN.equals(r.neighbors(LB, READ_PLAYER, 5)) + "  size=" + gN.size());
+            check(gN.equals(r.neighbors(LB, READ_PLAYER, 5)));
+            var gR = dto(g.playerRank(LB, READ_PLAYER));
+            System.out.println("GetPlayerRank  gRPC == REST: " + gR.equals(r.playerRank(LB, READ_PLAYER)) + "  " + gR);
+            check(gR.equals(r.playerRank(LB, READ_PLAYER)));
+            var gH = g.history(READ_PLAYER, 5).getMatchesCount();
+            System.out.println("GetMatchHistory gRPC == REST: " + (gH == r.history(READ_PLAYER, 5).size()) + "  size=" + gH);
+            check(gH == r.history(READ_PLAYER, 5).size());
 
-            var req = SubmitScoreRequest.newBuilder().setLeaderboardId(LB).setUserId(new UUID(0, 99_999).toString())
-                    .setScore(randomScore()).setMatchHash(UUID.randomUUID().toString())
-                    .setIdempotencyKey(UUID.randomUUID().toString()).build();
-            var first = g.submitScore(req);
-            var again = g.submitScore(req);
-            System.out.printf("SubmitScore    first replayed=%s, retry replayed=%s, same best=%s%n",
-                    first.getReplayed(), again.getReplayed(), first.getBestScore() == again.getBestScore());
+            var req = LeaderboardClient.oneVsOne(LB, 99_999, 99_998, randomDelta());
+            var first = g.submitMatch(req);
+            var again = g.submitMatch(req);
+            System.out.printf("SubmitMatch    first replayed=%s, retry replayed=%s, same scores=%s%n",
+                    first.getReplayed(), again.getReplayed(), first.getPlayersList().equals(again.getPlayersList()));
             check(!first.getReplayed() && again.getReplayed());
 
             // WatchTop: subscribe, push a new #1, expect a snapshot containing it within 2 s
@@ -326,14 +338,14 @@ public class Bench {
                         }
                     });
             frames.poll(2, TimeUnit.SECONDS);                       // initial snapshot
-            long top = g.top(LB, 1).getEntries(0).getScore() + 1;
-            String champ = new UUID(0, 77_777).toString();
-            g.submitScore(LB, champ, top, UUID.randomUUID().toString());
+            long champ = 77_777;
+            int top = g.top(LB, 1).getEntries(0).getScore(), mine = g.playerRank(LB, champ).getEntry().getScore();
+            g.submitMatch(LeaderboardClient.oneVsOne(LB, champ, 77_778, top - mine + 1));
             boolean pushed = false;
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (!pushed && System.nanoTime() < until) {
                 var f = frames.poll(200, TimeUnit.MILLISECONDS);
-                pushed = f != null && f.getEntries(0).getUserId().equals(champ);
+                pushed = f != null && f.getEntries(0).getPlayerId() == champ;
             }
             System.out.println("WatchTop       pushed new #1 within 2 s: " + pushed);
             check(pushed);
@@ -343,7 +355,11 @@ public class Bench {
     }
 
     static EntryDto dto(Entry e) {
-        return new EntryDto(e.getUserId(), e.getUsername(), e.getRegion(), e.getRank(), e.getScore());
+        return new EntryDto(e.getPlayerId(), e.getUsername(), e.getRegion(), e.getRank(), e.getScore());
+    }
+
+    static PlayerRankDto dto(PlayerRank r) {
+        return new PlayerRankDto(dto(r.getEntry()), r.getWins(), r.getLosses(), r.getBestScore());
     }
 
     /** Message (body) sizes of the real responses from the running service, raw and gzip. */
@@ -368,27 +384,28 @@ public class Bench {
                 |---|---:|---:|---:|---:|---:|
                 """);
         try (var g = new LeaderboardClient(GRPC)) {
-            row(sb, "GetTop response, 100 entries", g.top(LB, 100).toByteArray(), get.apply("/v1/leaderboards/" + LB + "/top?limit=100"));
-            row(sb, "GetTop response, 10 entries", g.top(LB, 10).toByteArray(), get.apply("/v1/leaderboards/" + LB + "/top?limit=10"));
-            row(sb, "GetNeighbors response, 11 entries", g.neighbors(LB, READ_USER, 5).toByteArray(),
-                    get.apply("/v1/leaderboards/" + LB + "/users/" + READ_USER + "/neighbors?radius=5"));
-            row(sb, "GetUserRank response, 1 entry", g.userRank(LB, READ_USER).toByteArray(),
-                    get.apply("/v1/leaderboards/" + LB + "/" + READ_USER));
-            String user = new UUID(0, 12_345).toString(), match = UUID.randomUUID().toString(), key = UUID.randomUUID().toString();
-            var pbReq = SubmitScoreRequest.newBuilder().setLeaderboardId(LB).setUserId(user).setScore(4321)
-                    .setMatchHash(match).setIdempotencyKey(key).build();
-            // REST carries leaderboard id in the path and the key in a header, so count those bytes too
-            byte[] jsonBody = json.writeValueAsBytes(Map.of("userId", user, "score", 4321, "matchHash", match));
-            row(sb, "SubmitScore request (JSON body only)", pbReq.toByteArray(), jsonBody);
-            var pbResp = g.submitScore(pbReq);
-            row(sb, "SubmitScore response", pbResp.toByteArray(),
-                    json.writeValueAsBytes(Map.of("bestScore", pbResp.getBestScore(), "rank", pbResp.getRank(), "replayed", pbResp.getReplayed())));
+            String base = "/v2/leaderboards/" + LB;
+            row(sb, "GetTop response, 100 entries", g.top(LB, 100).toByteArray(), get.apply(base + "/top?limit=100"));
+            row(sb, "GetTop response, 10 entries", g.top(LB, 10).toByteArray(), get.apply(base + "/top?limit=10"));
+            row(sb, "GetNeighbors response, 11 entries", g.neighbors(LB, READ_PLAYER, 5).toByteArray(),
+                    get.apply(base + "/players/" + READ_PLAYER + "/neighbors?radius=5"));
+            row(sb, "GetPlayerRank response, 1 entry + stats", g.playerRank(LB, READ_PLAYER).toByteArray(),
+                    get.apply(base + "/players/" + READ_PLAYER));
+            row(sb, "GetMatchHistory response, 20 matches", g.history(READ_PLAYER, 20).toByteArray(),
+                    get.apply("/v2/players/" + READ_PLAYER + "/matches?limit=20"));
+            var pbReq = LeaderboardClient.oneVsOne(LB, 12_345, 12_346, 20);
+            // REST carries the leaderboard id in the path, so its body has one field less
+            var restBody = new com.example.leaderboard.rest.LeaderboardRestController.SubmitMatchBody(pbReq.getMatchId(),
+                    pbReq.getFinishedAtMs(), pbReq.getDurationMs(), pbReq.getResultsList().stream()
+                    .map(x -> new com.example.leaderboard.rest.LeaderboardRestController.PlayerResultDto(
+                            x.getPlayerId(), x.getScoreDelta(), x.getIsWin(), x.getPlacement())).toList());
+            row(sb, "SubmitMatch request, 1v1", pbReq.toByteArray(), json.writeValueAsBytes(restBody));
+            var pbResp = g.submitMatch(pbReq);
+            var restResp = new com.example.leaderboard.rest.LeaderboardRestController.SubmitMatchResp(
+                    pbResp.getPlayersList().stream().map(x -> new com.example.leaderboard.rest.LeaderboardRestController
+                            .PlayerOutcomeDto(x.getPlayerId(), x.getScore(), x.getRank())).toList(), pbResp.getReplayed());
+            row(sb, "SubmitMatch response", pbResp.toByteArray(), json.writeValueAsBytes(restResp));
         }
-        sb.append("""
-
-                The SubmitScore JSON body leaves out the leaderboard id (in the URL path) and the idempotency key
-                (in the `Idempotency-Key` header), which Protobuf carries in the message. The wire table below includes them.
-                """);
         System.out.println(sb);
         return sb.toString();
     }
@@ -525,9 +542,9 @@ public class Bench {
     }
 
     /**
-     * Fault injection: pause Redis for 1 s in the middle of a SubmitScore run, with client retries on and off.
-     * Redis commands then time out (200 ms), the service answers UNAVAILABLE / 503, and only the retrying
-     * client recovers. Writes that committed in Postgres before Redis failed come back as replays.
+     * Fault injection: pause Redis for 1 s in the middle of a SubmitMatch run, with client retries on and off.
+     * Redis is only a cache: the first command after the pause times out (200 ms), the service marks the board
+     * stale and keeps committing to Postgres, so writes are expected to succeed either way.
      */
     static String chaos() throws Exception {
         System.out.println("== chaos (Redis paused 1 s during submit load)");
@@ -535,8 +552,8 @@ public class Bench {
 
                 ## Retries under a dependency failure
 
-                SubmitScore load for 8 s at concurrency 50; Redis is paused (`docker pause`) for 1 s starting at t = 3 s.
-                The server maps the Redis timeout to `UNAVAILABLE` / `503`; the client retries only those, reusing the idempotency key.
+                SubmitMatch load for 8 s at concurrency 50; Redis is paused (`docker pause`) for 1 s starting at t = 3 s.
+                Redis is a cache: the server commits to Postgres, marks the board stale and serves reads from Postgres.
 
                 | protocol | client retries | successful writes | failed writes | error rate | failures by code | p99 ms | max ms |
                 |---|---|---:|---:|---:|---|---:|---:|

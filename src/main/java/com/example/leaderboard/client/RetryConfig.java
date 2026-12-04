@@ -5,8 +5,8 @@ import java.util.Map;
 
 /**
  * gRPC service config with a retry policy. Only UNAVAILABLE is retried: the request did not reach
- * business logic, or a dependency was down. Retrying SubmitScore is safe because every attempt
- * carries the same idempotency key.
+ * business logic, or a dependency was down. Retrying SubmitMatch is safe because every attempt
+ * carries the same match id (the idempotency key).
  */
 public final class RetryConfig {
     public static final int MAX_ATTEMPTS = 4;
@@ -23,7 +23,7 @@ public final class RetryConfig {
                 "backoffMultiplier", 2.0,
                 "retryableStatusCodes", List.of("UNAVAILABLE"));
         Map<String, Object> method = Map.of(
-                "name", List.of(Map.of("service", "leaderboard.v1.LeaderboardService")),
+                "name", List.of(Map.of("service", "leaderboard.v2.LeaderboardService")),
                 "retryPolicy", retry);
         return Map.of("methodConfig", List.of(method));
     }

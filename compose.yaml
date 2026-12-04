@@ -1,13 +1,7 @@
+# Redis for the ranking cache. PostgreSQL comes from the DB tuning setup
+# (sis3-leaderboard-db-tuning/docker-compose.yml: primary on 5432, database lb).
 services:
-  postgres:
-    image: 'postgres:latest'
-    environment:
-      - 'POSTGRES_DB=leaderboard'
-      - 'POSTGRES_PASSWORD=leaderboard'
-      - 'POSTGRES_USER=leaderboard'
-    ports:
-      - '5432:5432'
   redis:
-    image: 'redis:latest'
+    image: 'redis:7'
     ports:
       - '6379:6379'

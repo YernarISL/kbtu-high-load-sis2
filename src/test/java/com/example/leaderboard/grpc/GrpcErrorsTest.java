@@ -33,6 +33,7 @@ class GrpcErrorsTest {
         assertEquals(Status.Code.INVALID_ARGUMENT, code(new DataIntegrityViolationException("fk")));
         assertEquals(Status.Code.NOT_FOUND, code(new Models.NotFound("x")));
         assertEquals(Status.Code.ALREADY_EXISTS, code(new Models.IdempotencyConflict("x")));
+        assertEquals(Status.Code.FAILED_PRECONDITION, code(new Models.LeaderboardClosed("x")));
         assertEquals(Status.Code.INTERNAL, code(new IllegalStateException("bug")));
     }
 }

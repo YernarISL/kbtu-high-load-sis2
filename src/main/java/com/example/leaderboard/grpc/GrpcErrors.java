@@ -29,15 +29,17 @@ public class GrpcErrors implements GrpcExceptionHandler {
         if (e instanceof StatusException se) return se.getStatus();
         if (e instanceof IllegalArgumentException) return Status.INVALID_ARGUMENT.withDescription(e.getMessage());
         if (e instanceof DataIntegrityViolationException)
-            return Status.INVALID_ARGUMENT.withDescription("unknown user or leaderboard");
+            return Status.INVALID_ARGUMENT.withDescription("unknown player");
         if (e instanceof Models.NotFound) return Status.NOT_FOUND.withDescription(e.getMessage());
         if (e instanceof Models.IdempotencyConflict) return Status.ALREADY_EXISTS.withDescription(e.getMessage());
+        if (e instanceof Models.LeaderboardClosed) return Status.FAILED_PRECONDITION.withDescription(e.getMessage());
         if (isTransient(e)) return Status.UNAVAILABLE.withDescription("dependency unavailable");
         return Status.INTERNAL.withDescription("internal error");
     }
 
     /**
-     * Pool exhausted, statement timeout, Redis down or slow: safe to retry. A pool timeout while opening the
+     * Pool exhausted, statement timeout, Postgres down: safe to retry. (Redis failures never reach the caller:
+     * Redis is a cache and reads fall back to Postgres.) A pool timeout while opening the
      * transaction surfaces as CannotCreateTransactionException, which is not a DataAccessException.
      */
     public static boolean isTransient(Throwable e) {

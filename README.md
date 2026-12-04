@@ -1,6 +1,6 @@
 # Game Leaderboard: gRPC service with a REST/JSON baseline
 
-A leaderboard service in Java 21 / Spring Boot 4 that exposes the same business logic twice: as a **gRPC service over HTTP/2 with Protobuf** (the protocol chosen in SLS1) and as a **REST/JSON API over HTTP/1.1** used as the measurement baseline. Writes are **idempotent** (client-supplied idempotency key plus a natural `match_hash` guard), every hop has a **timeout**, and the client **retries** only transient failures with exponential backoff. Rankings live in a Redis sorted set; PostgreSQL is the source of truth. The repository includes tests that prove the idempotency, retry and deadline behaviour, and a benchmark harness that measures latency, throughput, payload size and bytes on the wire for both protocols.
+A leaderboard service in Java 21 / Spring Boot 4 that exposes the same business logic twice: as a **gRPC service over HTTP/2 with Protobuf** and as a **REST/JSON API over HTTP/1.1** used as the measurement baseline. PostgreSQL is the source of truth and runs the **tuned schema** from the DB tuning work (secondary indexes for every API query, monthly partitions of the match log, one active season enforced by the database). Redis is **only a cache**: a ZSET per leaderboard for rank / top-N / neighbours, and a Spring Cache (`@Cacheable` + TTL) for `GET top` pages. When Redis is cold or down, every read is answered by the indexed Postgres queries. Writes are **idempotent** by match id, every hop has a **timeout**, and the client **retries** only transient failures.
 
 ## 1. Architecture
 
@@ -9,110 +9,133 @@ flowchart LR
   C[Client] --> GW[API Gateway / Load Balancer]
   GW -->|gRPC :9090, HTTP/2| SVC[Leaderboard service<br/>Spring Boot]
   GW -.->|REST :8080, HTTP/1.1, baseline| SVC
-  SVC --> PG[(PostgreSQL<br/>profiles, entries,<br/>score events,<br/>idempotency keys)]
-  SVC --> RD[(Redis ZSET<br/>ranks)]
-  SVC -.->|optional, not in this build| K[Kafka] -.-> W[Workers] -.-> PG
-  W -.-> RD
+  SVC -->|source of truth| PG[(PostgreSQL 16<br/>players, seasons, leaderboards,<br/>leaderboard_entries,<br/>match_results partitioned by month)]
+  SVC -->|cache| RD[(Redis<br/>ZSET per board,<br/>top pages with TTL)]
+  RD -. cold / down: fall back .-> PG
 ```
 
 Both the gRPC service and the REST controller are thin adapters over one `LeaderboardCore`, so any measured difference comes from the protocol and serialization, not from business logic.
+
+### Schema (Flyway `V1__schema.sql`)
+
+```
+players             (id bigint identity PK, username UNIQUE, region char(2), created_at)
+seasons             (id PK, starts_at, ends_at, is_active)   + UNIQUE INDEX ((true)) WHERE is_active
+leaderboards        (id PK, season_id FK, game_mode, UNIQUE(season_id, game_mode))
+leaderboard_entries (leaderboard_id FK, player_id FK, score, wins, losses, best_score, updated_at,
+                     PK(leaderboard_id, player_id))
+                     + INDEX (leaderboard_id, score DESC, player_id DESC)      -- top, rank, neighbours
+match_results       (match_id, player_id, leaderboard_id, score_delta, is_win, placement, duration_ms,
+                     finished_at, PK(match_id, player_id, finished_at))
+                     PARTITION BY RANGE (finished_at): monthly + DEFAULT
+                     + INDEX (player_id, finished_at DESC)                     -- match history
+```
+
+`ensure_match_partitions(from, to)` creates missing monthly partitions (UTC month boundaries) and moves rows that already landed in DEFAULT. The migration creates the current month + 3; `PartitionMaintenance` keeps that window moving (on startup and daily). The original tuning scripts (`before` / `after` schemas, used for EXPLAIN and pgbench) are kept in `db/tuning/` and are not Flyway migrations.
+
+| API | Postgres query (fallback / source) | Redis |
+| --- | --- | --- |
+| `GetTop` | `ORDER BY score DESC, player_id DESC LIMIT/OFFSET` (index scan) | `@Cacheable` page (TTL 5 s) over `ZREVRANGE` |
+| `GetPlayerRank` | PK lookup + `1 + count(*) WHERE (score, player_id) > (s, p)` | `ZREVRANK` (stats always from the PK lookup) |
+| `GetNeighbors` | two index ranges `(score, player_id) > / < (s, p)` | `ZREVRANK` + `ZREVRANGE` |
+| `GetMatchHistory` | `WHERE player_id = ? ORDER BY finished_at DESC` (per-partition index) | — |
+| `SubmitMatch` | insert into `match_results` + upsert `leaderboard_entries` | versioned `ZADD` after commit |
 
 ## 2. Why gRPC
 
 | Topic | Decision | Why |
 | --- | --- | --- |
-| Service protocol | gRPC over HTTP/2 + Protobuf | Binary payloads (estimated 0.5 KB writes, 5 KB reads), multiplexed connections, built-in deadlines, retries, server streaming |
+| Service protocol | gRPC over HTTP/2 + Protobuf | Binary payloads, multiplexed connections, built-in deadlines, retries, server streaming |
 | Real-time table updates | gRPC server streaming (`WatchTop`) | Same contract and tooling; WebSocket is only needed at the browser edge |
 | Baseline | REST/JSON on Spring MVC calling the same core logic | Isolates the protocol cost from business logic |
-| Ranking store | Redis sorted set (ZSET) | O(log N) rank, top-N and neighbour range queries |
-| Source of truth | PostgreSQL | Profiles, entries, match events, idempotency records |
-| Kafka + workers (from the HLD) | Not in this build: writes go to Postgres, then Redis | Keeps the protocol work measurable (see Limitations) |
+| Ranking | Redis ZSET as a cache over the indexed Postgres queries | O(log N) rank (a B-tree count is O(rank)); Postgres keeps serving if Redis is gone |
+| Source of truth | PostgreSQL, tuned schema | Profiles, entries, match log, partitions |
 
 ## 3. API contract
 
-The contract is [`src/main/proto/leaderboard/v1/leaderboard.proto`](src/main/proto/leaderboard/v1/leaderboard.proto). It evolves by adding fields with new numbers only.
+The contract is [`src/main/proto/leaderboard/v2/leaderboard.proto`](src/main/proto/leaderboard/v2/leaderboard.proto). v2 replaced v1 because the model changed: a write is a finished match (one result per player), and ids are numbers (players `bigint`, leaderboards `int`) instead of UUIDs.
 
-| gRPC (`leaderboard.v1.LeaderboardService`) | REST baseline |
+| gRPC (`leaderboard.v2.LeaderboardService`) | REST baseline |
 | --- | --- |
-| `SubmitScore` | `POST /v1/leaderboards/{id}/scores` + `Idempotency-Key` header |
-| `GetTop` | `GET /v1/leaderboards/{id}/top?limit&offset` |
-| `GetNeighbors` | `GET /v1/leaderboards/{id}/users/{uid}/neighbors?radius` |
-| `GetUserRank` | `GET /v1/leaderboards/{id}/{uid}` |
+| `SubmitMatch` | `POST /v2/leaderboards/{id}/matches` |
+| `GetTop` | `GET /v2/leaderboards/{id}/top?limit&offset` |
+| `GetNeighbors` | `GET /v2/leaderboards/{id}/players/{pid}/neighbors?radius` |
+| `GetPlayerRank` | `GET /v2/leaderboards/{id}/players/{pid}` |
+| `GetMatchHistory` | `GET /v2/players/{pid}/matches?limit&beforeMs` |
 | `WatchTop` (server streaming) | none: REST would need WebSocket or SSE |
 
-Errors map the same way on both sides, and only the transient one is retried:
+Scoring: a player's first match on a board starts from 1000; each result adds `score_delta`, the score never goes below 0, `best_score` keeps the maximum, `wins` / `losses` count results. Equal scores are ordered by player id, higher first, in both Postgres and Redis.
 
 | Cause | gRPC status | HTTP | Client retries? |
 | --- | --- | --- | --- |
-| Bad UUID, negative score, missing key or match hash, unknown user/board | `INVALID_ARGUMENT` | 400 | no |
-| User not ranked | `NOT_FOUND` | 404 | no |
-| Idempotency key reused with a different payload | `ALREADY_EXISTS` | 409 | no |
-| Pool exhausted, statement timeout, Redis down or slow | `UNAVAILABLE` | 503 | **yes** |
+| Bad UUID, missing field, duplicate player in a match, `finished_at` in the future, unknown player | `INVALID_ARGUMENT` | 400 | no |
+| Unknown leaderboard, player not ranked | `NOT_FOUND` | 404 | no |
+| Match id reused with a different payload | `ALREADY_EXISTS` | 409 | no |
+| Leaderboard of an inactive season | `FAILED_PRECONDITION` | 422 | no |
+| Pool exhausted, statement timeout, Postgres down | `UNAVAILABLE` | 503 | **yes** |
 
-## 4. Idempotency, timeouts and retries
+Redis failures never reach the caller.
 
-**Idempotency.** The client generates one `idempotency_key` per logical write and sends it on every attempt (`client/LeaderboardClient`, `client/RestLeaderboardClient`). In `LeaderboardCore.submitScore`:
+## 4. Idempotency, cache consistency, timeouts and retries
 
-1. The first statement of the transaction is `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING`. A concurrent request with the same key blocks on the unique index until the first transaction commits, so two parallel attempts can never both apply the write.
-2. On conflict the stored request hash (SHA-256 of board, user, score, match) is compared. Same hash: the stored result is returned with `replayed = true`. Different hash: `ALREADY_EXISTS` / 409.
-3. `score_events` (primary key `board, match_hash, user`) is a second guard: the same match result is never counted twice, even under a new key.
-4. The best score is kept with `GREATEST(...)` in Postgres and a Lua compare-and-set in Redis, so applying it twice is harmless.
-5. Redis is updated after the commit. If Redis fails at that point the call returns `UNAVAILABLE`; the client's retry is recognised as a replay and repairs Redis. This exact scenario is an integration test (`retryAfterRedisFailureReplaysAndRepairsRanking`).
+**Idempotency.** The game server generates the `match_id` (UUID) and sends the same request on every attempt (`client/LeaderboardClient`, `client/RestLeaderboardClient`). In `LeaderboardCore.submitMatch`, in one transaction:
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant S as gRPC server
-  participant P as PostgreSQL
-  participant R as Redis
-  C->>S: SubmitScore(key=K, deadline 2s)
-  S->>P: BEGIN, INSERT idempotency K, upsert score, COMMIT
-  S-xR: raise best score (Redis timeout 200 ms)
-  S--xC: UNAVAILABLE
-  Note over C: backoff ~100 ms, same key K
-  C->>S: SubmitScore(key=K)
-  S->>P: INSERT idempotency K conflicts, read stored result
-  S->>R: raise (replay-safe, repairs the ranking)
-  S-->>C: best_score, rank, replayed=true
-```
+1. `pg_advisory_xact_lock(match_id)` serializes concurrent attempts of one match.
+2. The match is looked up by `match_id` alone. `finished_at` is part of the partitioned table's primary key, so a retry with another timestamp would not conflict on insert; the lookup catches it. Same payload: the current scores are returned with `replayed = true`. Different payload: `ALREADY_EXISTS` / 409.
+3. Otherwise the results go into `match_results`, and each player's entry is upserted in `player_id` order, so two matches that share players cannot deadlock.
 
-**Timeouts.** Each inner timeout is smaller than the deadline of the caller above it. gRPC propagates the client's deadline to the server, and the service checks it (`grpc/Deadlines`) before doing work for a caller that has already given up.
+**Ranking cache (ZSET).** Keys per board share a hash tag: `lb:{id}:z` (member = player id zero-padded to 19 digits, so equal scores sort like `player_id DESC`), `lb:{id}:v` (version = wins + losses, +1 per match), `lb:{id}:ready` (TTL 6 h).
+- After the commit, a Lua script applies each new score only if its version is newer, so out-of-order updates and replays cannot roll a score back.
+- On startup and every 30 s, `RankingCacheLoader` rebuilds every board of the active season that is not loaded. It copies the board page by page by primary key into staging keys while live writes go to both copies, then renames them in one script. Other boards are rebuilt on their first read.
+- If the update after a commit fails (Redis down or slow), the write still succeeds and the board is marked stale. It is invalidated as soon as Redis answers again, so reads go to Postgres until the next rebuild. The `ready` TTL bounds any drift that could remain (for example, a crash between commit and cache update).
+- After a Redis error the cache is skipped for 1 s, so an outage costs one 200 ms timeout, not one per request.
+
+**Top pages (`@Cacheable` + TTL).** `TopCache.top` is cache-aside through Spring Cache on Redis (`config/CacheConfig`). The key is `top::<lb>:<limit>:<offset>`, the value is the page as JSON, and the TTL is `leaderboard.cache.top-ttl` (5 s). A miss computes the page (ZSET or Postgres) and stores it; concurrent misses on one instance compute it once (`sync = true`). Pages are not evicted on writes, so a page is at most one TTL old. `WatchTop` bypasses this cache and pushes fresh snapshots. Cache errors are logged and the page is computed uncached.
+
+**Timeouts.** Each inner timeout is smaller than the deadline of the caller above it. gRPC propagates the client's deadline, and the service checks it (`grpc/Deadlines`) before doing work for a caller that has already given up.
 
 | Hop | Timeout |
 | --- | --- |
 | Client write deadline (all attempts) | 2000 ms |
 | Client read deadline (all attempts) | 1000 ms |
 | Hikari connection wait | 500 ms |
-| Postgres statement (`statement_timeout`) | 800 ms |
+| Postgres statement (`statement_timeout`; parallel query off for API connections) | 800 ms |
 | Redis command | 200 ms |
 | Retry backoff | exponential from 100 ms, x2, max 1 s, full jitter, max 4 attempts |
 
-**Retries.** The gRPC channel retries from a service config (`client/RetryConfig`): only `UNAVAILABLE`, 4 attempts max, inside the call's deadline. `DEADLINE_EXCEEDED` is never retried by the channel (the budget is spent and the outcome is unknown); for writes the client makes one more attempt with the same key, which the idempotency key makes safe. The REST client applies the same rules to `503` and connection errors.
+**Retries.** The gRPC channel retries from a service config (`client/RetryConfig`): only `UNAVAILABLE`, at most 4 attempts, inside the call's deadline. `DEADLINE_EXCEEDED` is never retried by the channel. For writes the client makes one more attempt with the same request, which the match id makes safe. The REST client applies the same rules to `503` and connection errors.
 
 ## 5. How to run
 
 Requirements: JDK 21, Maven 3.9+, Docker.
 
 ```bash
-docker compose up -d                                   # PostgreSQL + Redis (compose.yaml)
+# PostgreSQL 16: the primary of the DB tuning setup (../sis3-leaderboard-db-tuning, port 5432, database lb, user postgres)
+(cd ../sis3-leaderboard-db-tuning && docker compose up -d primary replica)
+docker compose up -d redis                       # Redis (compose.yaml)
 mvn -DskipTests package
-java -jar target/leaderboard-0.0.1-SNAPSHOT.jar --spring.profiles.active=seed   # first run: 100,000 players
-# later runs: java -jar target/leaderboard-0.0.1-SNAPSHOT.jar
+java -jar target/leaderboard-0.0.1-SNAPSHOT.jar  # Flyway creates the schema on first start
+# test data, once (100k players, 500k matches = 1M match rows, ~40 s, ~0.3 GB + WAL on each node):
+docker exec -i sis3-leaderboard-db-tuning-primary-1 psql -U postgres -d lb -v ON_ERROR_STOP=1 < db/seed/seed.sql
 ```
 
-gRPC listens on `:9090` (server reflection is enabled, so `grpcurl -plaintext localhost:9090 list` works), REST on `:8080`.
+Connection settings can be overridden with `DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`. The seed refuses to run on a database that already has players. The tuning size (`-v players=1000000 -v matches=10000000`) needs about 5 GB on the primary, plus WAL and the same again on the replica.
 
 ```bash
-LB=00000000-0000-0000-0000-000000000001
-U=00000000-0000-0000-0000-000000009c40                 # player 40000
-curl "localhost:8080/v1/leaderboards/$LB/top?limit=3"
-curl "localhost:8080/v1/leaderboards/$LB/users/$U/neighbors?radius=5"
-curl -X POST "localhost:8080/v1/leaderboards/$LB/scores" -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: demo-1' -d "{\"userId\":\"$U\",\"score\":7000,\"matchHash\":\"m-1\"}"
-# repeat the POST: same result with "replayed": true; change the score with the same key: 409
+curl "localhost:8080/v2/leaderboards/5/top?limit=3"               # 1st call: miss; repeats within 5 s: hit
+docker exec leaderboard-redis-1 redis-cli PTTL top::5:3:0         # remaining TTL of that page
+curl "localhost:8080/v2/leaderboards/5/players/40000/neighbors?radius=5"
+curl -X POST localhost:8080/v2/leaderboards/5/matches -H 'Content-Type: application/json' -d '{
+  "matchId":"6f1c7a52-6a43-4d0e-9a51-2b1f0f2d1a01","finishedAtMs":'$(date +%s000)',"durationMs":600000,
+  "results":[{"playerId":40000,"scoreDelta":25,"isWin":true,"placement":1},
+             {"playerId":40001,"scoreDelta":-25,"isWin":false,"placement":2}]}'
+# repeat the same POST: same scores with "replayed": true; change a delta with the same matchId: 409
+curl "localhost:8080/v2/players/40000/matches?limit=5"
 ```
 
-**Tests** (Docker must be running for the Testcontainers test):
+gRPC listens on `:9090` (server reflection is on: `grpcurl -plaintext localhost:9090 list`), REST on `:8080`.
+
+**Tests** (Docker must be running for Testcontainers):
 
 ```bash
 mvn test
@@ -120,11 +143,11 @@ mvn test
 
 | Test | What it proves |
 | --- | --- |
-| `RetryAndDeadlineTest` (in-process gRPC) | `UNAVAILABLE` is retried with the same idempotency key and succeeds; retries stop at 4 attempts; `INVALID_ARGUMENT` / `NOT_FOUND` / `ALREADY_EXISTS` are never retried; a slow server fails with `DEADLINE_EXCEEDED` at the deadline, and the server sees the client's deadline |
-| `GrpcErrorsTest` | transient failures (Redis timeout or down, connection pool exhausted, including the pool timeout raised when a transaction is opened) map to `UNAVAILABLE`; client mistakes never do |
-| `LeaderboardServiceIntegrationTest` (PostgreSQL 16 + Redis 7 in Testcontainers) | 16 concurrent requests with one key apply once (15 replays, 1 score event); key reuse with another payload is rejected; the same match under a new key counts once; a lower score never lowers the best; a Redis outage after commit is repaired by the retry; gRPC and REST return the same data and the same error codes end to end |
+| `RetryAndDeadlineTest` (in-process gRPC) | `UNAVAILABLE` is retried with the same match id and succeeds; retries stop at 4 attempts; client errors are never retried; a slow server fails with `DEADLINE_EXCEEDED` at the deadline, and the server sees the client's deadline |
+| `GrpcErrorsTest` | transient failures map to `UNAVAILABLE`; client mistakes, unknown ids, conflicts and closed boards never do |
+| `LeaderboardServiceIntegrationTest` (PostgreSQL 16 + Redis 7 in Testcontainers, the real Flyway schema) | 16 concurrent attempts of one match apply once; a reused match id with another payload or another `finished_at` is rejected; score floor at 0 and `best_score`; closed / unknown boards and unknown players are rejected with nothing written; history paging; **Postgres and the Redis ZSET return the same order, ties and ranks** for top, pages, neighbours and rank; a loaded cache is updated by writes; **Redis paused: writes succeed, reads come from Postgres, the board is invalidated and rebuilt**; **`GET top` is cache-aside: a miss stores the page with the TTL, hits serve it (gRPC and REST), it expires and is recomputed**; errors are not cached; partition maintenance moves rows out of DEFAULT; gRPC and REST end to end |
 
-**Benchmark** (against the running, seeded service):
+**Benchmark** (against the running service with the default seed):
 
 ```bash
 bash bench/run-bench.sh            # smoke + payload + wire + latency + chaos, writes bench/out/results.md
@@ -132,6 +155,8 @@ bash bench/run-bench.sh latency    # one part only; tune with BENCH_OPTS="-Dbenc
 ```
 
 ## 6. Benchmark method
+
+> **Note.** The method and results below were measured with the previous version (API v1, UUID schema, best-score writes, 100,000 players). They have not been re-run after the move to the tuned schema and API v2. `Bench.java` is updated for v2 (leaderboard 5, player 40,000, 1v1 `SubmitMatch` writes), so `bash bench/run-bench.sh` produces fresh numbers.
 
 The harness is [`src/test/java/com/example/leaderboard/bench/Bench.java`](src/test/java/com/example/leaderboard/bench/Bench.java). It drives both protocols from one Java process with the **production clients** (deadlines and retries on), and it fully deserializes every response (Protobuf objects vs Jackson records), so both sides do the work a real caller does.
 
@@ -236,33 +261,32 @@ The server maps the Redis timeout to `UNAVAILABLE` / `503`; the client retries o
 ## 8. Limitations and next steps
 
 - **No TLS or authentication yet.** Both would be added at the gateway (mTLS between gateway and service) and apply equally to both protocols.
-- **Kafka and workers from the HLD are omitted.** To plug them in, replace the transaction body with a transactional outbox: insert the idempotency row and an outbox record, return, and let a worker do the entry upsert and `ranking.raise`. Both steps are already replay-safe, so Kafka's at-least-once delivery is fine.
-- **Hot-board sharding.** One ZSET per board; if a single board becomes the bottleneck, split it by score bucket. Keys already use a Redis Cluster hash tag (`lb:{id}`).
-- **Reconciliation job.** A periodic job should rebuild Redis from Postgres (the seed runner already does this for one board) to repair any drift a client that never retries could leave behind.
-- **Season-end rewards**: a scheduled job over `leaderboard_entries` (`LeaderboardEntryRepository.pageForRewards`).
-- **Tie-breaking**: equal scores are ordered by user ID (Redis member order), which is deterministic but not "first to reach the score". A composite score (points, then earliest timestamp) would fix that.
-- **Idempotency-key retention**: keys are never deleted yet. A daily job should delete keys older than 24 h (`IdempotencyKeyRepository.deleteOlderThan`).
-- **WatchTop is per instance.** With several replicas, `ScoreChanged` should be fanned out through Redis Pub/Sub or Kafka so every replica flushes.
-- **Benchmark scope.** Everything runs on one laptop (client, server, Postgres and Redis share 4 CPUs), so absolute numbers are low and the client competes with the server for CPU. Relative differences are the meaningful result. Run on separate machines for production capacity numbers.
-- **REST request headers are minimal.** The JDK HttpClient sends very few headers; browsers and SDKs typically send more (user agent, cookies, auth), which widens the HTTP/1.1 vs HPACK gap in practice.
+- **Kafka and workers from the HLD are omitted.** `SubmitMatch` is already idempotent by match id, so an at-least-once consumer can call the same code.
+- **Top pages can be up to one TTL (5 s) old**; `WatchTop` is the live view. Evicting pages on every write would need a key scan per write.
+- **Rank on the write path** is returned only when the ZSET is loaded (0 otherwise), because the Postgres rank query is O(rank).
+- **Season end**: a job should mark the season inactive, compute final ranks (`rank() OVER (ORDER BY score DESC, player_id DESC)` over the same index) and store rewards.
+- **Old partitions** are never dropped; a retention job can `DETACH` + `DROP` a month in milliseconds.
+- **WatchTop is per instance.** With several replicas, `ScoreChanged` should be fanned out through Redis Pub/Sub or Kafka.
+- **Hot-board sharding.** One ZSET per board; keys already use a Redis Cluster hash tag (`lb:{id}`).
+- **Kubernetes** (next step): run Flyway as a Job or init container rather than on every pod start, the seed as a one-off Job, and the settings from a ConfigMap / Secret (`DB_URL`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`).
 
 ## 9. Repository layout
 
 ```
-src/main/proto/leaderboard/v1/leaderboard.proto   gRPC contract
+src/main/proto/leaderboard/v2/leaderboard.proto   gRPC contract
 src/main/java/com/example/leaderboard/
-  core/        Models, LeaderboardCore (idempotent writes), RankingStore (Redis ZSET), ProfileCache
-  grpc/        LeaderboardGrpcService, GrpcErrors (status mapping), Deadlines, TopBroadcaster (WatchTop), Pb
-  rest/        LeaderboardRestController, RestErrors (REST/JSON baseline)
+  core/        LeaderboardCore (matches, reads with fallback), RankingCache (Redis ZSET + Lua),
+               RankingCacheLoader (warm-up, rebuild, invalidation), TopCache (@Cacheable top pages),
+               LeaderboardCatalog, ProfileCache, PartitionMaintenance, Models
+  entity/      JPA entities of the tuned schema (Player, Season, Leaderboard, LeaderboardEntry, MatchResult)
+  repository/  Spring Data repositories with the tuned queries; MatchWriter (write path in SQL)
+  config/      CacheConfig (Spring Cache on Redis, TTL, error handler)
+  grpc/        LeaderboardGrpcService, GrpcErrors, Deadlines, TopBroadcaster (WatchTop), Pb
+  rest/        LeaderboardRestController, RestErrors
   client/      LeaderboardClient (gRPC), RestLeaderboardClient, RetryConfig
-  seed/        SeedRunner (profile "seed")
-  entity/, repository/   JPA model of the domain (users, boards, entries, games, events, keys)
-src/main/resources/application.properties   ports and timeouts
-src/main/resources/db/migration/            Flyway migrations
-src/test/java/com/example/leaderboard/
-  RetryAndDeadlineTest, LeaderboardServiceIntegrationTest
-  bench/Bench.java                          benchmark harness
-bench/run-bench.sh                          runs the harness
-bench/out/results.md                        latest measured results
-compose.yaml                                PostgreSQL + Redis
+src/main/resources/db/migration/V1__schema.sql   Flyway: tuned schema + partition function
+db/seed/seed.sql                                 test data (psql, not a migration)
+db/tuning/                                       original before/after tuning scripts (reference)
+src/test/java/com/example/leaderboard/           tests; bench/Bench.java benchmark harness
+compose.yaml                                     Redis (Postgres comes from the DB tuning setup)
 ```

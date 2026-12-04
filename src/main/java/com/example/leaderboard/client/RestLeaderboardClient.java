@@ -1,8 +1,11 @@
 package com.example.leaderboard.client;
 
 import com.example.leaderboard.rest.LeaderboardRestController.EntryDto;
-import com.example.leaderboard.rest.LeaderboardRestController.SubmitBody;
-import com.example.leaderboard.rest.LeaderboardRestController.SubmitResp;
+import com.example.leaderboard.rest.LeaderboardRestController.MatchRecordDto;
+import com.example.leaderboard.rest.LeaderboardRestController.PlayerRankDto;
+import com.example.leaderboard.rest.LeaderboardRestController.PlayerResultDto;
+import com.example.leaderboard.rest.LeaderboardRestController.SubmitMatchBody;
+import com.example.leaderboard.rest.LeaderboardRestController.SubmitMatchResp;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -20,7 +23,7 @@ import java.util.concurrent.ThreadLocalRandom;
 /**
  * REST/JSON client with the same rules as the gRPC client: a total time budget per call,
  * retries on 503 and connection errors only (exponential backoff, full jitter, max 4 attempts),
- * and one Idempotency-Key reused on every attempt of a write.
+ * and the same body (same match id, the idempotency key) on every attempt of a write.
  */
 public final class RestLeaderboardClient {
     private static final TypeReference<List<EntryDto>> ENTRIES = new TypeReference<>() {
@@ -46,32 +49,41 @@ public final class RestLeaderboardClient {
                 .connectTimeout(Duration.ofMillis(500)).build();
     }
 
-    public SubmitResp submitScore(String lb, String user, long score, String matchHash) {
-        return submitScore(lb, user, score, matchHash, UUID.randomUUID().toString());
+    private static final TypeReference<List<MatchRecordDto>> MATCHES = new TypeReference<>() {
+    };
+
+    /** A finished 1v1 match with a fresh match id, like {@link LeaderboardClient#oneVsOne}. */
+    public static SubmitMatchBody oneVsOne(long winner, long loser, int delta) {
+        return new SubmitMatchBody(UUID.randomUUID().toString(), System.currentTimeMillis(), 600_000,
+                List.of(new PlayerResultDto(winner, delta, true, 1), new PlayerResultDto(loser, -delta, false, 2)));
     }
 
-    public SubmitResp submitScore(String lb, String user, long score, String matchHash, String idemKey) {
-        var req = HttpRequest.newBuilder(URI.create(base + "/v1/leaderboards/" + lb + "/scores"))
-                .header("Content-Type", "application/json").header("Idempotency-Key", idemKey)
-                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(new SubmitBody(user, score, matchHash))));
+    public SubmitMatchResp submitMatch(int lb, SubmitMatchBody body) {
+        var req = HttpRequest.newBuilder(URI.create(base + "/v2/leaderboards/" + lb + "/matches"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
         try {
-            return json.readValue(send(req, LeaderboardClient.WRITE_MS), SubmitResp.class);
+            return json.readValue(send(req, LeaderboardClient.WRITE_MS), SubmitMatchResp.class);
         } catch (Timeout t) {
-            // Budget spent, outcome unknown: the idempotency key makes one more attempt safe.
-            return json.readValue(send(req, LeaderboardClient.WRITE_MS), SubmitResp.class);
+            // Budget spent, outcome unknown: the match id makes one more attempt safe.
+            return json.readValue(send(req, LeaderboardClient.WRITE_MS), SubmitMatchResp.class);
         }
     }
 
-    public List<EntryDto> top(String lb, int limit) {
-        return json.readValue(get("/v1/leaderboards/" + lb + "/top?limit=" + limit), ENTRIES);
+    public List<EntryDto> top(int lb, int limit) {
+        return json.readValue(get("/v2/leaderboards/" + lb + "/top?limit=" + limit), ENTRIES);
     }
 
-    public List<EntryDto> neighbors(String lb, String user, int radius) {
-        return json.readValue(get("/v1/leaderboards/" + lb + "/users/" + user + "/neighbors?radius=" + radius), ENTRIES);
+    public List<EntryDto> neighbors(int lb, long player, int radius) {
+        return json.readValue(get("/v2/leaderboards/" + lb + "/players/" + player + "/neighbors?radius=" + radius), ENTRIES);
     }
 
-    public EntryDto userRank(String lb, String user) {
-        return json.readValue(get("/v1/leaderboards/" + lb + "/" + user), EntryDto.class);
+    public PlayerRankDto playerRank(int lb, long player) {
+        return json.readValue(get("/v2/leaderboards/" + lb + "/players/" + player), PlayerRankDto.class);
+    }
+
+    public List<MatchRecordDto> history(long player, int limit) {
+        return json.readValue(get("/v2/players/" + player + "/matches?limit=" + limit), MATCHES);
     }
 
     private byte[] get(String path) {
