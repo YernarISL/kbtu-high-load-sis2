@@ -1,6 +1,26 @@
-# Redis (ranking cache) and Kafka (async write path). PostgreSQL comes from the DB tuning setup
-# (sis3-leaderboard-db-tuning/docker-compose.yml: primary on 5432, database lb).
+# Everything the service needs locally: PostgreSQL (source of truth), Redis (cache), Kafka (async write path).
+#   docker compose up -d
 services:
+  # Database lb, user postgres without a password (local dev only). The schema is created by Flyway on the
+  # first application start; test data: db/seed/seed.sql (README, section 5).
+  postgres:
+    image: 'postgres:16'
+    environment:
+      POSTGRES_DB: lb
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ['postgres', '-c', 'config_file=/etc/postgresql/postgresql.conf']
+    volumes:
+      - ./db/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - pgdata:/var/lib/postgresql/data
+    shm_size: 1g
+    mem_limit: 2g
+    ports:
+      - '5432:5432'
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'postgres', '-d', 'lb']
+      interval: 2s
+      retries: 30
+
   redis:
     image: 'redis:7'
     ports:
@@ -38,4 +58,5 @@ services:
       - kafka-data:/var/lib/kafka/data
 
 volumes:
+  pgdata:
   kafka-data:

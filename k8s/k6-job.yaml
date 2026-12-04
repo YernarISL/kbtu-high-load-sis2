@@ -1,0 +1,29 @@
+# k6 runs inside the cluster and calls the Service, so kube-proxy spreads the load over all pods, new ones too
+# (a kubectl port-forward would pin every connection to one pod). The script comes from the ConfigMap "k6-script".
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: k6
+  namespace: leaderboard
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: {app: k6}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: k6
+          image: grafana/k6:0.54.0
+          args: ["run", "--quiet", "/scripts/load.js"]
+          env:
+            - {name: BASE_URL, value: "http://leaderboard:8080"}
+            - {name: PEAK_RPS, value: "200"}
+          resources:
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: script, mountPath: /scripts}
+      volumes:
+        - name: script
+          configMap: {name: k6-script}

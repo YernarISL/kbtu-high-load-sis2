@@ -31,3 +31,6 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# load test logs
+k8s/out/

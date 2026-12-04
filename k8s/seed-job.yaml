@@ -1,0 +1,27 @@
+# Test data (db/seed/seed.sql, 100k players / 500k matches), once the application has created the schema.
+# The script comes from the ConfigMap "seed-sql" (k8s/deploy.sh creates it from the file).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed
+  namespace: leaderboard
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: seed
+          image: postgres:16
+          command: ["bash", "-c"]
+          args:
+            - |
+              until psql -h postgres -U postgres -d lb -tAc "select 1 from flyway_schema_history" 2>/dev/null | grep -q 1; do
+                echo "waiting for the schema (Flyway runs on the first app start)"; sleep 3
+              done
+              psql -h postgres -U postgres -d lb -v ON_ERROR_STOP=1 -f /seed/seed.sql
+          volumeMounts:
+            - {name: seed, mountPath: /seed}
+      volumes:
+        - name: seed
+          configMap: {name: seed-sql}

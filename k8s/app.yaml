@@ -1,0 +1,62 @@
+# The leaderboard service: 2..5 pods (k8s/hpa.yaml), REST on 8080, gRPC on 9090.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: leaderboard-config
+  namespace: leaderboard
+data:
+  DB_URL: jdbc:postgresql://postgres:5432/lb
+  DB_USER: postgres
+  REDIS_HOST: redis
+  KAFKA_BOOTSTRAP: kafka:9092
+  # JIT warm-up before the readiness probe passes (config/WarmUpRunner): pods added by the HPA start warm
+  LEADERBOARD_WARMUP_REQUESTS: "300"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leaderboard
+  namespace: leaderboard
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: leaderboard}
+  template:
+    metadata:
+      labels: {app: leaderboard}
+    spec:
+      containers:
+        - name: app
+          image: leaderboard:local          # built into minikube's Docker by k8s/deploy.sh
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef: {name: leaderboard-config}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9090}
+          # The HPA scales on CPU usage relative to this request: 50% of 250m = 125m per pod on average.
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 768Mi}
+          # Spring Boot exposes these probe groups automatically when it runs on Kubernetes
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 5
+            failureThreshold: 36              # up to 3 min for the first start (Flyway, JIT, cache warm-up)
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leaderboard
+  namespace: leaderboard
+spec:
+  selector: {app: leaderboard}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: grpc, port: 9090, targetPort: grpc}

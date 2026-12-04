@@ -1,0 +1,10 @@
+{
+  "name": "leaderboard: minikube + k6",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": { "version": "latest", "helm": "none", "minikube": "latest" }
+  },
+  "hostRequirements": { "cpus": 4, "memory": "16gb", "storage": "32gb" },
+  "postStartCommand": "docker info > /dev/null && echo 'Ready: bash k8s/deploy.sh, then bash k8s/load-test.sh'"
+}

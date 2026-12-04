@@ -1,0 +1,83 @@
+# PostgreSQL 16, one instance, data on a PersistentVolumeClaim (minikube default storage class).
+# Settings follow db/postgres/postgresql.conf, with less memory for the minikube node.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  namespace: leaderboard
+data:
+  postgresql.conf: |
+    listen_addresses = '*'
+    max_connections = 150            # up to 5 app pods x 20 pooled connections + seed/psql
+    shared_buffers = 256MB
+    effective_cache_size = 1GB
+    work_mem = 4MB
+    maintenance_work_mem = 256MB
+    random_page_cost = 1.1
+    jit = off
+    max_wal_size = 1GB
+    checkpoint_timeout = 15min
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: leaderboard
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: leaderboard
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate                   # one writer on the volume at a time
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          args: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+          env:
+            - {name: POSTGRES_DB, value: lb}
+            - {name: POSTGRES_HOST_AUTH_METHOD, value: trust}   # demo cluster only; use a Secret otherwise
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "postgres", "-d", "lb"]}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1536Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: config, mountPath: /etc/postgresql}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: postgres-data}
+        - name: config
+          configMap: {name: postgres-config}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: leaderboard
+spec:
+  selector: {app: postgres}
+  ports:
+    - {port: 5432, targetPort: 5432}
