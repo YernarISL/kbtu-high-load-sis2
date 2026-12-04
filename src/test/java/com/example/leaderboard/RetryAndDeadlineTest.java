@@ -1,7 +1,7 @@
 package com.example.leaderboard;
 
 import com.example.leaderboard.client.RetryConfig;
-import com.example.leaderboard.grpc.v1.*;
+import com.example.leaderboard.grpc.v2.*;
 import io.grpc.*;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -39,7 +39,7 @@ class RetryAndDeadlineTest {
         return LeaderboardServiceGrpc.newBlockingStub(ch);
     }
 
-    /** Fails with the given status `failures` times, then succeeds; records the idempotency key of every attempt. */
+    /** Fails with the given status `failures` times, then succeeds; records the match id (idempotency key) of every attempt. */
     private static class Flaky extends LeaderboardServiceGrpc.LeaderboardServiceImplBase {
         final AtomicInteger calls = new AtomicInteger();
         final List<String> keys = new ArrayList<>();
@@ -52,27 +52,30 @@ class RetryAndDeadlineTest {
         }
 
         @Override
-        public void submitScore(SubmitScoreRequest r, StreamObserver<SubmitScoreResponse> o) {
-            keys.add(r.getIdempotencyKey());
+        public void submitMatch(SubmitMatchRequest r, StreamObserver<SubmitMatchResponse> o) {
+            keys.add(r.getMatchId());
             if (calls.incrementAndGet() <= failures) {
                 o.onError(status.asRuntimeException());
                 return;
             }
-            o.onNext(SubmitScoreResponse.newBuilder().setBestScore(r.getScore()).build());
+            o.onNext(SubmitMatchResponse.newBuilder().addPlayers(PlayerOutcome.newBuilder()
+                    .setPlayerId(r.getResults(0).getPlayerId()).setScore(42)).build());
             o.onCompleted();
         }
     }
 
-    private static SubmitScoreRequest req() {
-        return SubmitScoreRequest.newBuilder().setScore(42).setIdempotencyKey("key-1").build();
+    private static SubmitMatchRequest req() {
+        return SubmitMatchRequest.newBuilder().setLeaderboardId(5).setMatchId("key-1")
+                .addResults(PlayerResult.newBuilder().setPlayerId(7).setScoreDelta(25).setIsWin(true).setPlacement(1))
+                .build();
     }
 
     @Test
-    void retriesUnavailableThenSucceeds_withTheSameIdempotencyKey() throws Exception {
+    void retriesUnavailableThenSucceeds_withTheSameMatchId() throws Exception {
         var impl = new Flaky(2, Status.UNAVAILABLE);
-        var resp = stub(impl, true).withDeadlineAfter(2, TimeUnit.SECONDS).submitScore(req());
+        var resp = stub(impl, true).withDeadlineAfter(2, TimeUnit.SECONDS).submitMatch(req());
 
-        assertEquals(42, resp.getBestScore());
+        assertEquals(42, resp.getPlayers(0).getScore());
         assertEquals(3, impl.calls.get());                    // 2 failures + 1 success
         assertEquals(List.of("key-1", "key-1", "key-1"), impl.keys);
     }
@@ -81,7 +84,7 @@ class RetryAndDeadlineTest {
     void givesUpAfterMaxAttempts() throws Exception {
         var impl = new Flaky(100, Status.UNAVAILABLE);
         var e = assertThrows(StatusRuntimeException.class,
-                () -> stub(impl, true).withDeadlineAfter(5, TimeUnit.SECONDS).submitScore(req()));
+                () -> stub(impl, true).withDeadlineAfter(5, TimeUnit.SECONDS).submitMatch(req()));
 
         assertEquals(Status.Code.UNAVAILABLE, e.getStatus().getCode());
         assertEquals(RetryConfig.MAX_ATTEMPTS, impl.calls.get());
@@ -92,7 +95,7 @@ class RetryAndDeadlineTest {
         for (Status s : List.of(Status.INVALID_ARGUMENT, Status.NOT_FOUND, Status.ALREADY_EXISTS)) {
             var impl = new Flaky(1, s);
             var e = assertThrows(StatusRuntimeException.class,
-                    () -> stub(impl, true).withDeadlineAfter(2, TimeUnit.SECONDS).submitScore(req()));
+                    () -> stub(impl, true).withDeadlineAfter(2, TimeUnit.SECONDS).submitMatch(req()));
             assertEquals(s.getCode(), e.getStatus().getCode());
             assertEquals(1, impl.calls.get(), "must not retry " + s.getCode());
         }
@@ -102,7 +105,7 @@ class RetryAndDeadlineTest {
     void withoutRetryPolicyTheFirstFailureSurfaces() throws Exception {
         var impl = new Flaky(1, Status.UNAVAILABLE);
         assertThrows(StatusRuntimeException.class,
-                () -> stub(impl, false).withDeadlineAfter(2, TimeUnit.SECONDS).submitScore(req()));
+                () -> stub(impl, false).withDeadlineAfter(2, TimeUnit.SECONDS).submitMatch(req()));
         assertEquals(1, impl.calls.get());
     }
 

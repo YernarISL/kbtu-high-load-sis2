@@ -1,6 +1,6 @@
 package com.example.leaderboard.client;
 
-import com.example.leaderboard.grpc.v1.*;
+import com.example.leaderboard.grpc.v2.*;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
@@ -27,37 +27,46 @@ public final class LeaderboardClient implements AutoCloseable {
         this.stub = LeaderboardServiceGrpc.newBlockingStub(channel);
     }
 
-    /** One logical write = one key, however many attempts it takes. */
-    public SubmitScoreResponse submitScore(String lb, String user, long score, String matchHash) {
-        return submitScore(SubmitScoreRequest.newBuilder().setLeaderboardId(lb).setUserId(user).setScore(score)
-                .setMatchHash(matchHash).setIdempotencyKey(UUID.randomUUID().toString()).build());
+    /** A finished 1v1 match with a fresh match id: the winner gains {@code delta}, the loser loses it. */
+    public static SubmitMatchRequest oneVsOne(int lb, long winner, long loser, int delta) {
+        return SubmitMatchRequest.newBuilder().setLeaderboardId(lb).setMatchId(UUID.randomUUID().toString())
+                .setFinishedAtMs(System.currentTimeMillis()).setDurationMs(600_000)
+                .addResults(PlayerResult.newBuilder().setPlayerId(winner).setScoreDelta(delta).setIsWin(true).setPlacement(1))
+                .addResults(PlayerResult.newBuilder().setPlayerId(loser).setScoreDelta(-delta).setIsWin(false).setPlacement(2))
+                .build();
     }
 
-    public SubmitScoreResponse submitScore(SubmitScoreRequest req) {
+    /** One logical write = one match id, however many attempts it takes: always resend the same request. */
+    public SubmitMatchResponse submitMatch(SubmitMatchRequest req) {
         try {
-            return stub.withDeadlineAfter(WRITE_MS, TimeUnit.MILLISECONDS).submitScore(req);
+            return stub.withDeadlineAfter(WRITE_MS, TimeUnit.MILLISECONDS).submitMatch(req);
         } catch (StatusRuntimeException e) {
             // The channel never retries DEADLINE_EXCEEDED (the budget is spent) and the outcome is unknown.
-            // The idempotency key makes one more attempt safe.
+            // The match id makes one more attempt safe.
             if (e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED)
-                return stub.withDeadlineAfter(WRITE_MS, TimeUnit.MILLISECONDS).submitScore(req);
+                return stub.withDeadlineAfter(WRITE_MS, TimeUnit.MILLISECONDS).submitMatch(req);
             throw e;
         }
     }
 
-    public GetTopResponse top(String lb, int limit) {
+    public GetTopResponse top(int lb, int limit) {
         return stub.withDeadlineAfter(READ_MS, TimeUnit.MILLISECONDS)
                 .getTop(GetTopRequest.newBuilder().setLeaderboardId(lb).setLimit(limit).build());
     }
 
-    public GetNeighborsResponse neighbors(String lb, String user, int radius) {
+    public GetNeighborsResponse neighbors(int lb, long player, int radius) {
         return stub.withDeadlineAfter(READ_MS, TimeUnit.MILLISECONDS).getNeighbors(
-                GetNeighborsRequest.newBuilder().setLeaderboardId(lb).setUserId(user).setRadius(radius).build());
+                GetNeighborsRequest.newBuilder().setLeaderboardId(lb).setPlayerId(player).setRadius(radius).build());
     }
 
-    public Entry userRank(String lb, String user) {
-        return stub.withDeadlineAfter(READ_MS, TimeUnit.MILLISECONDS).getUserRank(
-                GetUserRankRequest.newBuilder().setLeaderboardId(lb).setUserId(user).build());
+    public PlayerRank playerRank(int lb, long player) {
+        return stub.withDeadlineAfter(READ_MS, TimeUnit.MILLISECONDS).getPlayerRank(
+                GetPlayerRankRequest.newBuilder().setLeaderboardId(lb).setPlayerId(player).build());
+    }
+
+    public GetMatchHistoryResponse history(long player, int limit) {
+        return stub.withDeadlineAfter(READ_MS, TimeUnit.MILLISECONDS).getMatchHistory(
+                GetMatchHistoryRequest.newBuilder().setPlayerId(player).setLimit(limit).build());
     }
 
     @Override
